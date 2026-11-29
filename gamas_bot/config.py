@@ -704,7 +704,7 @@ class Settings:
     #: Bot username without ``@``. The Mini App builds its invite, share,
     #: support and purchase deep links from this instead of hardcoding a name
     #: that changes per deployment.
-    bot_username: str = "Gamas_bot"
+    bot_username: str = "Gamas_jozveh_bot"
 
     # --- Learning loop (quiz) ----------------------------------------------
     #: Credit (seconds) charged per generated quiz question, before generation.
@@ -1622,7 +1622,7 @@ def from_env(env_file: str | None = None) -> Settings:
             "TELEGRAM_API_BASE_URL", "https://api.telegram.org"
         ).rstrip("/"),
         webapp_url=_env("WEBAPP_URL").strip().rstrip("/"),
-        bot_username=_env("BOT_USERNAME", "Gamas_bot").strip().lstrip("@"),
+        bot_username=_env("BOT_USERNAME", "Gamas_jozveh_bot").strip().lstrip("@"),
         quiz_cost_seconds_per_question=_env_int(
             "QUIZ_COST_SECONDS_PER_QUESTION", 60, minimum=1, maximum=86_400
         ),

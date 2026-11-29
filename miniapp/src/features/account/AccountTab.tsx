@@ -71,7 +71,7 @@ export function AccountTab({
   const displayName =
     [tgUser.first_name, tgUser.last_name].filter(Boolean).join(" ") || "دانش‌آموز گاماس";
   const initial = displayName.trim().slice(0, 1) || "گ";
-  const botUsername = me.bot_username || "Gamas_bot";
+  const botUsername = me.bot_username || "Gamas_jozveh_bot";
   const inviteLink = `https://t.me/${botUsername}?start=ref_${me.user_id}`;
 
   const options = plans.data?.plans ?? [];
@@ -385,7 +385,7 @@ export function AccountTab({
         <section>
           <SectionTitle
             title="امتیاز پاداش"
-            hint="امتیاز از پاسخ درست در یک‌سؤال به دست می‌آید."
+            hint="امتیاز از پاسخ درست در اکسپلور به دست می‌آید."
           />
           <div className="divide-y divide-line2 overflow-hidden rounded-card border border-line bg-surface2">
             <div className="flex items-center justify-between px-4 py-3">

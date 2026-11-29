@@ -434,7 +434,7 @@ export function Divider() {
   return <div className="h-px w-full bg-line2" aria-hidden />;
 }
 
-/* --- paper quiz vocabulary (مرور and یک‌سؤال share it) ------------------- */
+/* --- paper quiz vocabulary (مرور and اکسپلور share it) ------------------- */
 
 export type PaperOptionState = "idle" | "chosen" | "correct" | "wrong" | "muted";
 

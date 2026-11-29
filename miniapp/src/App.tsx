@@ -14,11 +14,11 @@ import { ErrorState } from "./ui/states";
 
 type Tab = "review" | "library" | "explore" | "account";
 
-/* Study first: the tab bar reads مرور · کتابخانه · یک‌سؤال · حساب من. */
+/* Study first: the tab bar reads مرور · کتابخانه · اکسپلور · حساب من. */
 const TABS: { key: Tab; label: string; icon: IconName }[] = [
   { key: "review", label: "مرور", icon: "review" },
   { key: "library", label: "کتابخانه", icon: "library" },
-  { key: "explore", label: "یک‌سؤال", icon: "explore" },
+  { key: "explore", label: "اکسپلور", icon: "explore" },
   { key: "account", label: "حساب من", icon: "account" },
 ];
 
@@ -200,8 +200,16 @@ export default function App() {
     );
   }
 
+  const isExplore = tab === "explore";
+
   return (
-    <div className="relative mx-auto w-full max-w-md px-4 pb-28 pt-4">
+    <div
+      className={
+        isExplore
+          ? "relative w-full min-h-[100dvh] overflow-x-hidden pb-[calc(68px+env(safe-area-inset-bottom,0px))]"
+          : "relative mx-auto w-full max-w-md px-4 pb-28 pt-4"
+      }
+    >
       {/* On wide screens the navy void carries the monogram, quietly. */}
       <div
         aria-hidden
@@ -231,7 +239,7 @@ export default function App() {
         )}
 
         {mounted.has("explore") && (
-          <div role="tabpanel" aria-label="یک‌سؤال" hidden={tab !== "explore"}>
+          <div role="tabpanel" aria-label="اکسپلور" hidden={tab !== "explore"}>
             <ExploreTab onReward={reloadMe} />
           </div>
         )}

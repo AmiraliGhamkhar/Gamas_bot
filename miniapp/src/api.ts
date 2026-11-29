@@ -370,6 +370,9 @@ export const api = {
 
 /** Save a fetched blob through the browser (Telegram WebView friendly). */
 export function saveBlob(blob: Blob, filename: string): void {
+  if (!blob || blob.size === 0) {
+    throw new Error("فایل دریافتی خالی یا ناقص است.");
+  }
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
