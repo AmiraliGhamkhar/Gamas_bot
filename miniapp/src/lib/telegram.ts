@@ -123,7 +123,7 @@ export function initTelegram(): void {
       .querySelector('meta[name="theme-color"]')
       ?.setAttribute("content", APP_GROUND);
   }
-  // Vertical swipes belong to the page (the یک‌سؤال feed is a snap list).
+  // Vertical swipes belong to the page (the اکسپلور feed is a snap list).
   if (app.isVersionAtLeast?.("7.7")) safe(app.disableVerticalSwipes);
 }
 

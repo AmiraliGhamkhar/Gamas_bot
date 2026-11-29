@@ -285,6 +285,25 @@ async def seed_explore_questions(
             retired_ids = set(legacy_ids)
             report["retired_legacy"] = len(legacy_ids)
 
+            active_keys = {q.key for q in bank}
+            old_seed_rows = await _rows(
+                db.db,
+                "SELECT question_id, seed_key FROM explore_questions "
+                "WHERE status = 'approved' AND created_by IS NULL AND seed_key IS NOT NULL",
+            )
+            retired_seed_ids = [
+                int(row["question_id"])
+                for row in old_seed_rows
+                if str(row["seed_key"]) not in active_keys
+            ]
+            for question_id in retired_seed_ids:
+                await db.db.execute(
+                    "UPDATE explore_questions SET status = 'rejected' WHERE question_id = ?",
+                    (question_id,),
+                )
+            retired_ids.update(retired_seed_ids)
+            report["retired_legacy"] += len(retired_seed_ids)
+
         existing_keys = {
             str(row["seed_key"])
             for row in await _rows(

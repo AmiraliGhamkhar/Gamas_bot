@@ -10,7 +10,7 @@ import { ExploreCard } from "./ExploreCard";
 import { PREFETCH_MARGIN, useExploreFeed } from "./useExploreFeed";
 
 /**
- * یک‌سؤال — the continuous academic feed.
+ * اکسپلور — the continuous academic feed.
  *
  * Interaction model: one question per viewport, moved by the phone's own
  * vertical scroll with CSS snap points. There is no carousel library, no
@@ -129,8 +129,8 @@ export function ExploreTab({ onReward }: { onReward: () => void }) {
 
   if (feed.loading && items.length === 0) {
     return (
-      <div className="space-y-4">
-        <ScreenHeader title="یک‌سؤال" subtitle="فید پیوستهٔ سؤال‌های کوتاه." />
+      <div className="space-y-4 px-4 pt-4">
+        <ScreenHeader title="اکسپلور" subtitle="فید پیوستهٔ سؤال‌های علوم پزشکی." />
         <ListSkeleton rows={3} />
       </div>
     );
@@ -138,8 +138,8 @@ export function ExploreTab({ onReward }: { onReward: () => void }) {
 
   if (feed.error && items.length === 0) {
     return (
-      <div className="space-y-4">
-        <ScreenHeader title="یک‌سؤال" />
+      <div className="space-y-4 px-4 pt-4">
+        <ScreenHeader title="اکسپلور" />
         <ErrorState message={feed.error} onRetry={feed.loadMore} />
       </div>
     );
@@ -147,10 +147,10 @@ export function ExploreTab({ onReward }: { onReward: () => void }) {
 
   if (!feed.loading && items.length === 0) {
     return (
-      <div className="space-y-4">
+      <div className="space-y-4 px-4 pt-4">
         <ScreenHeader
-          title="یک‌سؤال"
-          subtitle="سؤال‌های کوتاه با منبع علمی، برای مرور در زمان‌های مرده."
+          title="اکسپلور"
+          subtitle="سؤال‌های دانشگاهی علوم پزشکی با منبع علمی معتبر."
         />
         <EmptyState
           emblem="network"
@@ -167,32 +167,33 @@ export function ExploreTab({ onReward }: { onReward: () => void }) {
   }
 
   return (
-    <div className="flex flex-col">
-      <ScreenHeader
-        title="یک‌سؤال"
-        subtitle="با کشیدن انگشت، سؤال بعدی را ببینید."
-        actions={
-          <span className="flex items-center gap-1 rounded-pill border border-line bg-surface px-2.5 py-1 text-[11px] text-muted">
-            <Icon name="spark" size={13} className="text-brand" />
-            <span className="nums">{toFa(answeredCount)} پاسخ</span>
-          </span>
-        }
-      />
+    <div className="flex h-[calc(100dvh-68px-env(safe-area-inset-bottom,0px))] w-full flex-col overflow-x-hidden pt-[env(safe-area-inset-top,0px)]">
+      <div className="px-4 pt-3">
+        <ScreenHeader
+          title="اکسپلور"
+          subtitle="مرور پیوستهٔ سؤال‌های دانشگاهی علوم پزشکی."
+          actions={
+            <span className="flex items-center gap-1 rounded-pill border border-line bg-surface px-2.5 py-1 text-[11px] text-muted">
+              <Icon name="spark" size={13} className="text-brand" />
+              <span className="nums">{toFa(answeredCount)} پاسخ</span>
+            </span>
+          }
+        />
+      </div>
 
       {/*
         The scroll surface. `snap-y snap-mandatory` turns plain touch scrolling
-        into a page-at-a-time feed with zero JavaScript, and the height is the
-        viewport minus the header and the fixed tab bar, so a card never spills
-        under the navigation.
+        into a page-at-a-time feed with zero JavaScript, and `flex-1 min-h-0`
+        fills the remaining viewport height above the fixed tab bar.
       */}
       <div
         ref={scrollerRef}
         data-testid="explore-feed"
         role="feed"
         tabIndex={0}
-        aria-label="فید سؤال‌های یک‌سؤال"
-        className="no-scrollbar snap-y snap-mandatory overflow-y-auto overscroll-contain"
-        style={{ height: cardHeight ? `${cardHeight}px` : "calc(100dvh - 190px)" }}
+        aria-label="فید سؤال‌های اکسپلور"
+        className="no-scrollbar min-h-0 flex-1 snap-y snap-mandatory overflow-y-auto overscroll-contain px-3 sm:px-5"
+        style={cardHeight ? { height: `${cardHeight}px` } : undefined}
       >
         {items.map((item, index) => (
           <div

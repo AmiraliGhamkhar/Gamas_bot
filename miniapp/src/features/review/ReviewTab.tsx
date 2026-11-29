@@ -185,7 +185,7 @@ function QuestionView({
             onClick={share}
             className="mr-auto"
           >
-            {shareBusy ? "در حال ارسال…" : "ارسال به یک‌سؤال"}
+            {shareBusy ? "در حال ارسال…" : "ارسال به اکسپلور"}
           </Button>
         )}
       </div>

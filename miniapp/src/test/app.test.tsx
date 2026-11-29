@@ -219,7 +219,7 @@ describe("Gamas Mini App shell", () => {
     expect(screen.getAllByRole("tab").map((node) => node.textContent)).toEqual([
       "مرور",
       "کتابخانه",
-      "یک‌سؤال",
+      "اکسپلور",
       "حساب من",
     ]);
 
@@ -284,8 +284,8 @@ describe("Gamas Mini App shell", () => {
     render(<App />);
     await screen.findByRole("tab", { name: "حساب من" });
 
-    await user.click(tab("یک‌سؤال"));
-    const explore = await screen.findByRole("tabpanel", { name: "یک‌سؤال" });
+    await user.click(tab("اکسپلور"));
+    const explore = await screen.findByRole("tabpanel", { name: "اکسپلور" });
     expect(await within(explore).findByText("واحد ساختاری بدن چیست؟")).toBeTruthy();
     // No internal counts or scores are exposed to the user.
     expect(within(explore).queryByText(/۲۰۰|امتیاز داخلی/)).toBeNull();

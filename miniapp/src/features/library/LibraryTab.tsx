@@ -148,15 +148,20 @@ function AssetRow({
   onError: (message: string) => void;
 }) {
   const [busy, setBusy] = useState(false);
+  const [downloaded, setDownloaded] = useState(false);
   const meta = assetMeta(asset.kind);
 
   const download = async () => {
+    if (busy) return;
     setBusy(true);
+    setDownloaded(false);
     haptic("tap");
     try {
       const result = await api.downloadAsset(packId, asset.asset_id);
       saveBlob(result.blob, result.filename || fallbackAssetName(asset));
+      setDownloaded(true);
       haptic("success");
+      setTimeout(() => setDownloaded(false), 2500);
     } catch (error) {
       haptic("error");
       onError(describeError(error) || "دریافت فایل انجام نشد.");
@@ -173,13 +178,13 @@ function AssetRow({
       trailing={
         <Button
           variant="ghost"
-          icon={busy ? "refresh" : "download"}
+          icon={busy ? "refresh" : downloaded ? "check" : "download"}
           onClick={download}
           disabled={busy}
-          className="px-2.5 text-xs"
+          className={`px-2.5 text-xs ${downloaded ? "text-ok" : ""}`}
           aria-label={`دانلود ${asset.title || meta.label}`}
         >
-          {busy ? "…" : "دانلود"}
+          {busy ? "در حال دانلود…" : downloaded ? "دانلود شد" : "دانلود"}
         </Button>
       }
     />
