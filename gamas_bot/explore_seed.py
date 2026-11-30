@@ -1,6 +1,6 @@
 """Idempotent seeding of the curated Explore question bank.
 
-The bank itself lives in :mod:`gamas_bot.explore_bank` (200 hand-written
+The bank itself lives in :mod:`gamas_bot.explore_bank` (hand-written
 questions). This module owns everything about *putting it in the database*:
 
 * a stable identity per question (``explore_questions.seed_key``, migration 042),
@@ -36,7 +36,7 @@ import unicodedata
 from functools import lru_cache
 from typing import Any, Iterable
 
-from .explore_bank import BANK, TOPICS, SeedQuestion
+from .explore_bank import BANK, GENERAL_BANK, MEDICAL_BANK, TOPICS, SeedQuestion
 from .explore_sources import validate_catalog, validate_source
 
 #: Any pair of questions whose normalized token sets overlap at least this much
@@ -138,12 +138,20 @@ def _is_legacy_generated(text: str) -> bool:
     )
 
 
+#: The bank's required size: the general collection plus the medical set.
+#: Kept as a derived constant so a future collection cannot drift from the
+#: number the seeding contract (and its tests) promise.
+EXPECTED_BANK_SIZE = len(GENERAL_BANK) + len(MEDICAL_BANK)
+
+
 def validate_seed_bank(bank: Iterable[SeedQuestion] = BANK) -> list[str]:
     """Return every structural or uniqueness problem in *bank* (empty = valid)."""
     items = list(bank)
     errors: list[str] = list(validate_catalog())
-    if len(items) != 200:
-        errors.append(f"expected 200 questions, found {len(items)}")
+    if len(items) != EXPECTED_BANK_SIZE:
+        errors.append(
+            f"expected {EXPECTED_BANK_SIZE} questions, found {len(items)}"
+        )
 
     seen_keys: dict[str, str] = {}
     seen_texts: dict[str, str] = {}
@@ -285,7 +293,7 @@ async def seed_explore_questions(
             retired_ids = set(legacy_ids)
             report["retired_legacy"] = len(legacy_ids)
 
-            active_keys = {q.key for q in bank}
+            active_keys = {q.key for q in BANK}
             old_seed_rows = await _rows(
                 db.db,
                 "SELECT question_id, seed_key FROM explore_questions "

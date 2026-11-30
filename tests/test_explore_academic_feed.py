@@ -28,7 +28,7 @@ from gamas_bot.explore_recommender import (
     recommend_explore_feed,
     recommend_explore_page,
 )
-from gamas_bot.explore_seed import seed_explore_questions
+from gamas_bot.explore_seed import EXPECTED_BANK_SIZE, seed_explore_questions
 from gamas_bot.explore_sources import (
     EVIDENCE_LEVELS,
     SOURCES,
@@ -210,11 +210,11 @@ class ExploreFeedDatabaseTests(unittest.IsolatedAsyncioTestCase):
     # -------------------------------------------------------------- seeding
     async def test_seeding_writes_verified_sources(self) -> None:
         report = await seed_explore_questions(self.db)
-        self.assertEqual(report["inserted"], 200)
+        self.assertEqual(report["inserted"], EXPECTED_BANK_SIZE)
         rows = await self.db.db.execute_fetchall(
             "SELECT * FROM explore_questions WHERE status = 'approved'"
         )
-        self.assertEqual(len(rows), 200)
+        self.assertEqual(len(rows), EXPECTED_BANK_SIZE)
         for row in rows:
             payload = row_source_payload(dict(row))
             self.assertIsNotNone(payload, row["question_text"])
@@ -251,14 +251,15 @@ class ExploreFeedDatabaseTests(unittest.IsolatedAsyncioTestCase):
         approved = await self.db.db.execute_fetchall(
             "SELECT COUNT(*) AS n FROM explore_questions WHERE status = 'approved'"
         )
-        self.assertEqual(int(approved[0]["n"]), 200)
+        self.assertEqual(int(approved[0]["n"]), EXPECTED_BANK_SIZE)
 
     # ----------------------------------------------------------- pagination
     async def test_pages_never_repeat_a_question_within_a_session(self) -> None:
         await seed_explore_questions(self.db)
         seen: list[int] = []
         cursor = ""
-        for _ in range(20):
+        # Enough pages to enumerate the whole bank at the smallest page size.
+        for _ in range(EXPECTED_BANK_SIZE // 10 + 10):
             page = await recommend_explore_page(self.db, USER, limit=DEFAULT_PAGE_SIZE, cursor=cursor)
             if not page.items:
                 break
@@ -268,7 +269,9 @@ class ExploreFeedDatabaseTests(unittest.IsolatedAsyncioTestCase):
             if not page.has_more:
                 break
         self.assertEqual(len(seen), len(set(seen)), "a question was served twice")
-        self.assertEqual(len(seen), 200, "the whole unseen bank should be reachable")
+        self.assertEqual(
+            len(seen), EXPECTED_BANK_SIZE, "the whole unseen bank should be reachable"
+        )
 
     async def test_page_size_is_clamped(self) -> None:
         await seed_explore_questions(self.db)

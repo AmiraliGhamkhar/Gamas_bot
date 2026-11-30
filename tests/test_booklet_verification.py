@@ -272,3 +272,58 @@ def test_exact_markdown_table_needs_no_semantic_request_but_swapped_rows_do():
     swapped = verify_booklet(replace(draft, sections=(replace(section, table=swapped_table),)), doc, plan)
     assert not swapped.passed
     assert any(issue.code in {"semantic_unverified", "number_mismatch"} for issue in swapped.issues)
+
+
+def test_closest_sentence_index_is_identical_to_the_linear_scan():
+    """The indexed scan must pick the same excerpt as the original max() scan.
+
+    `_section_evidence` used to re-tokenize every source sentence for every
+    claim (quadratic work on a long booklet). The index folds each sentence once;
+    ties still resolve to the first candidate, so findings and excerpts do not
+    change.
+    """
+    from gamas_bot.booklet_verification import _closest, _SentenceIndex
+    from gamas_bot.notes_evidence import content_words
+
+    sentences = ("طول نمونه 75 mm است.", "جهت تابش تغییر می‌کند.", "طول نمونه در آزمایش ثبت شد.")
+    for assertion in ("طول نمونه 75 mm است.", "جهت تابش به سطح بیرونی وابسته است.", "", "هیچ"):
+        expected = max(sentences, key=lambda text: len(content_words(assertion) & content_words(text)), default="")
+        expected = expected if content_words(assertion) & content_words(expected) else ""
+        assert _SentenceIndex(sentences).closest(assertion) == expected == _closest(assertion, sentences)
+    assert _closest("طول", ()) == ""
+
+
+
+def test_sections_sharing_one_scope_share_one_analysis_and_keep_their_findings():
+    """Neighbours of one source span reuse its analysis without losing findings.
+
+    A cited section can resolve to a scope shared with its neighbours. The memo
+    is per `_inspect` call and must never merge two sections' findings; this
+    fixture keeps the per-section report (exact code and section) unchanged.
+    """
+    from gamas_bot import booklet_verification as verification
+
+    document = NormalizedDocument.from_source_text("در آزمایش جرم خاک برابر 125 g و دما 25 C ثبت شد.")
+    plan = plan_from_document(document)
+    topic = plan.topics[0]
+    ref = topic.unit_ids[0]
+    sections = tuple(
+        n.NoteSection("آزمایش", paragraphs=(claim,), topic_id=topic.id,
+                      source_block_ids=(ref,), section_id=f"n{index}")
+        for index, claim in enumerate(("جرم خاک 125 g بود.", "جرم خاک 999 g بود."))
+    )
+    draft = n.StructuredNotes(title="آزمایش خاک", sections=sections)
+    calls: list[str] = []
+    original = verification._scope_facts
+
+    def counting(text):
+        calls.append(text)
+        return original(text)
+
+    with patch.object(verification, "_scope_facts", counting):
+        report = verify_booklet(draft, document, plan, strict=True)
+    codes = sorted((issue.code, issue.section_id) for issue in report.issues)
+    assert ("number_mismatch", "n1") in codes
+    assert not [item for item in codes if item[0] == "number_mismatch" and item[1] == "n0"]
+    # Both sections cite the same span, so the analysis ran once for both.
+    assert len(calls) == 1
