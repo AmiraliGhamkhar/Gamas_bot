@@ -285,7 +285,7 @@ async def seed_explore_questions(
             retired_ids = set(legacy_ids)
             report["retired_legacy"] = len(legacy_ids)
 
-            active_keys = {q.key for q in bank}
+            active_keys = {q.key for q in BANK}
             old_seed_rows = await _rows(
                 db.db,
                 "SELECT question_id, seed_key FROM explore_questions "
