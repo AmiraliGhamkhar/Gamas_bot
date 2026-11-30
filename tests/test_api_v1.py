@@ -118,7 +118,11 @@ class ApiV1Tests(unittest.IsolatedAsyncioTestCase):
         # The account payload carries the bot username the UI builds links from.
         s, body = await asyncio.to_thread(_call_wsgi, self.app, "GET", "/api/v1/me", headers=alice)
         self.assertTrue(s.startswith("200"), s)
-        self.assertEqual(json.loads(body)["bot_username"], "Gamas_bot")
+        # Assert against the configured value, not a copy of it: the deployed
+        # username changed once already and this test then failed for no reason.
+        self.assertEqual(
+            json.loads(body)["bot_username"], make_settings().bot_username
+        )
 
         # Subscription is readable now (the field name bug made it a 500).
         s, body = await asyncio.to_thread(

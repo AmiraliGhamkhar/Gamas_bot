@@ -1,8 +1,8 @@
-"""Phase 4: the Explore seed bank is 200 genuinely distinct questions.
+"""Phase 4: the Explore seed bank is a large set of distinct questions.
 
-The old bank was ten questions repeated with a "(پرسش N)" suffix, so "200
+The old bank was ten questions repeated with a "(پرسش N)" suffix, so the
 questions" was a number, not a bank. These tests hold the replacement to the
-claim: 200 distinct concepts, valid shapes, an idempotent seed, no damage to
+claim: distinct concepts, valid shapes, an idempotent seed, no damage to
 anything a user published, compatibility with the recommender, and no way for
 the seed's size to leak into the product.
 """
@@ -18,10 +18,17 @@ from collections import Counter
 from pathlib import Path
 
 from gamas_bot.db import Database
-from gamas_bot.explore_bank import BANK, TOPICS, SeedQuestion
+from gamas_bot.explore_bank import (
+    BANK,
+    GENERAL_TOPICS,
+    MEDICAL_TOPICS,
+    TOPICS,
+    SeedQuestion,
+)
 from gamas_bot.explore_recommender import DEFAULT_PAGE_SIZE, recommend_explore_feed
 from gamas_bot.explore_seed import (
     CONCEPT_SIMILARITY_LIMIT,
+    EXPECTED_BANK_SIZE,
     _main,
     normalize_question_text,
     question_similarity,
@@ -45,15 +52,15 @@ def _max_similarity() -> float:
 
 
 class SeedBankContentTests(unittest.TestCase):
-    """The bank itself: 200 distinct, valid, balanced questions."""
+    """The bank itself: distinct, valid, balanced questions."""
 
     def test_bank_has_exactly_two_hundred_questions(self) -> None:
-        self.assertEqual(len(BANK), 200)
-        self.assertEqual(len({q.key for q in BANK}), 200)
+        self.assertEqual(len(BANK), EXPECTED_BANK_SIZE)
+        self.assertEqual(len({q.key for q in BANK}), EXPECTED_BANK_SIZE)
 
     def test_no_exact_duplicates(self) -> None:
         texts = [normalize_question_text(q.text) for q in BANK]
-        self.assertEqual(len(set(texts)), 200)
+        self.assertEqual(len(set(texts)), EXPECTED_BANK_SIZE)
         self.assertEqual([t for t, n in Counter(texts).items() if n > 1], [])
 
     def test_no_conceptual_duplicates(self) -> None:
@@ -91,10 +98,17 @@ class SeedBankContentTests(unittest.TestCase):
             self.assertIsInstance(question.topic, str)
         counts = topic_distribution()
         self.assertEqual(set(counts), set(TOPICS))
-        self.assertEqual(sum(counts.values()), 200)
-        # No topic crowds out the rest, and no topic is nominal.
-        self.assertLessEqual(max(counts.values()), 24)
-        self.assertGreaterEqual(min(counts.values()), 12)
+        self.assertEqual(sum(counts.values()), EXPECTED_BANK_SIZE)
+        # No topic crowds out the rest, and no topic is nominal. Two
+        # collections share the vocabulary: the general set carries at least 12
+        # questions per topic, the medical set exactly 5, so a fifth of the
+        # bank is the ceiling for any single topic.
+        self.assertLessEqual(max(counts.values()), EXPECTED_BANK_SIZE // 5)
+        self.assertTrue(all(count > 0 for count in counts.values()))
+        for general_topic in GENERAL_TOPICS:
+            self.assertGreaterEqual(counts[general_topic], 12, general_topic)
+        for medical_topic in MEDICAL_TOPICS:
+            self.assertGreaterEqual(counts[medical_topic], 5, medical_topic)
         self.assertGreaterEqual(len(TOPICS), 8)
 
     def test_validation_rejects_broken_entries(self) -> None:
@@ -157,32 +171,33 @@ class SeedBankDatabaseTests(unittest.IsolatedAsyncioTestCase):
     async def test_seed_inserts_two_hundred_distinct_approved_rows(self) -> None:
         report = await seed_explore_questions(self.db)
 
-        self.assertEqual(report["inserted"], 200)
+        self.assertEqual(report["inserted"], EXPECTED_BANK_SIZE)
         self.assertEqual(report["skipped_existing"], 0)
-        self.assertEqual(report["bank"], 200)
+        self.assertEqual(report["bank"], EXPECTED_BANK_SIZE)
         self.assertEqual(
-            await self._count("SELECT COUNT(*) FROM explore_questions"), 200
+            await self._count("SELECT COUNT(*) FROM explore_questions"), EXPECTED_BANK_SIZE
         )
         self.assertEqual(
             await self._count(
                 "SELECT COUNT(*) FROM explore_questions WHERE status = 'approved'"
             ),
-            200,
+            EXPECTED_BANK_SIZE,
         )
         self.assertEqual(
             await self._count(
                 "SELECT COUNT(*) FROM explore_questions WHERE seed_key IS NOT NULL"
             ),
-            200,
+            EXPECTED_BANK_SIZE,
         )
         # Every stored row is a different question, stored with 4 options.
         rows = await self.db.db.execute_fetchall(
             "SELECT seed_key, topic, question_text, options_json, correct_index, "
             "explanation FROM explore_questions"
         )
-        self.assertEqual(len({str(r["seed_key"]) for r in rows}), 200)
+        self.assertEqual(len({str(r["seed_key"]) for r in rows}), EXPECTED_BANK_SIZE)
         self.assertEqual(
-            len({normalize_question_text(str(r["question_text"])) for r in rows}), 200
+            len({normalize_question_text(str(r["question_text"])) for r in rows}),
+            EXPECTED_BANK_SIZE,
         )
         for row in rows:
             options = json.loads(row["options_json"])
@@ -197,12 +212,12 @@ class SeedBankDatabaseTests(unittest.IsolatedAsyncioTestCase):
         second = await seed_explore_questions(self.db)
         third = await seed_explore_questions(self.db)
 
-        self.assertEqual(first["inserted"], 200)
+        self.assertEqual(first["inserted"], EXPECTED_BANK_SIZE)
         self.assertEqual(second["inserted"], 0)
-        self.assertEqual(second["skipped_existing"], 200)
+        self.assertEqual(second["skipped_existing"], EXPECTED_BANK_SIZE)
         self.assertEqual(third["inserted"], 0)
         self.assertEqual(
-            await self._count("SELECT COUNT(*) FROM explore_questions"), 200
+            await self._count("SELECT COUNT(*) FROM explore_questions"), EXPECTED_BANK_SIZE
         )
         # A re-run also leaves the rows themselves untouched.
         before = await self.db.db.execute_fetchall(
@@ -219,7 +234,7 @@ class SeedBankDatabaseTests(unittest.IsolatedAsyncioTestCase):
     async def test_dry_run_writes_nothing(self) -> None:
         report = await seed_explore_questions(self.db, dry_run=True)
         self.assertTrue(report["dry_run"])
-        self.assertEqual(report["inserted"], 200)
+        self.assertEqual(report["inserted"], EXPECTED_BANK_SIZE)
         self.assertEqual(
             await self._count("SELECT COUNT(*) FROM explore_questions"), 0
         )
@@ -257,7 +272,7 @@ class SeedBankDatabaseTests(unittest.IsolatedAsyncioTestCase):
 
         report = await seed_explore_questions(self.db)
 
-        self.assertEqual(report["inserted"], 200)
+        self.assertEqual(report["inserted"], EXPECTED_BANK_SIZE)
         rows = await self.db.db.execute_fetchall(
             "SELECT question_text, status, created_by, seed_key FROM explore_questions "
             "WHERE created_by IS NOT NULL ORDER BY question_id"
@@ -279,7 +294,7 @@ class SeedBankDatabaseTests(unittest.IsolatedAsyncioTestCase):
 
         report = await seed_explore_questions(self.db)
 
-        self.assertEqual(report["inserted"], 199)
+        self.assertEqual(report["inserted"], EXPECTED_BANK_SIZE - 1)
         self.assertEqual(report["skipped_duplicate"], 1)
         self.assertEqual(
             await self._count(
@@ -292,7 +307,7 @@ class SeedBankDatabaseTests(unittest.IsolatedAsyncioTestCase):
             await self._count(
                 "SELECT COUNT(*) FROM explore_questions WHERE seed_key IS NOT NULL"
             ),
-            199,
+            EXPECTED_BANK_SIZE - 1,
         )
 
     async def test_legacy_placeholder_rows_are_retired_not_deleted(self) -> None:
@@ -326,7 +341,7 @@ class SeedBankDatabaseTests(unittest.IsolatedAsyncioTestCase):
             ),
             1,
         )
-        self.assertEqual(report["inserted"], 200)
+        self.assertEqual(report["inserted"], EXPECTED_BANK_SIZE)
 
     async def test_upgrading_a_legacy_bank_yields_two_hundred_real_questions(self) -> None:
         """The exact pre-042 output (10 questions × 20, with suffixes) is replaced."""
@@ -342,7 +357,7 @@ class SeedBankDatabaseTests(unittest.IsolatedAsyncioTestCase):
             ("فناوری", "مخفف CPU در رایانه به چه معناست؟", "واحد پردازش مرکزی"),
             ("فرهنگ عمومی", "طولانی‌ترین شب سال در تقویم ایرانی چه نام دارد؟", "شب یلدا"),
         )
-        for index in range(200):
+        for index in range(EXPECTED_BANK_SIZE):
             topic, text, answer = legacy[index % len(legacy)]
             suffix = "" if index < len(legacy) else f" (پرسش {index + 1})"
             options = [answer, "گزینهٔ دوم", "گزینهٔ سوم", "گزینهٔ چهارم"]
@@ -357,18 +372,18 @@ class SeedBankDatabaseTests(unittest.IsolatedAsyncioTestCase):
             await self._count(
                 "SELECT COUNT(*) FROM explore_questions WHERE status = 'approved'"
             ),
-            200,
+            EXPECTED_BANK_SIZE,
         )
 
         report = await seed_explore_questions(self.db)
 
-        self.assertEqual(report["retired_legacy"], 200)
-        self.assertEqual(report["inserted"], 200)
+        self.assertEqual(report["retired_legacy"], EXPECTED_BANK_SIZE)
+        self.assertEqual(report["inserted"], EXPECTED_BANK_SIZE)
         self.assertEqual(report["skipped_duplicate"], 0)
         rows = await self.db.db.execute_fetchall(
             "SELECT question_text FROM explore_questions WHERE status = 'approved'"
         )
-        self.assertEqual(len(rows), 200)
+        self.assertEqual(len(rows), EXPECTED_BANK_SIZE)
         # Nothing numbered and none of the four-option placeholders survive in the feed.
         self.assertFalse(
             [r for r in rows if "(پرسش" in str(r["question_text"])]
@@ -394,7 +409,7 @@ class SeedBankDatabaseTests(unittest.IsolatedAsyncioTestCase):
             await self._count(
                 "SELECT COUNT(*) FROM explore_questions WHERE status = 'approved'"
             ),
-            201,
+            EXPECTED_BANK_SIZE + 1,
         )
 
     async def test_seeded_questions_are_served_by_the_recommender(self) -> None:

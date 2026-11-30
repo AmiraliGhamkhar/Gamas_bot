@@ -1,17 +1,20 @@
-"""Keep the regression suite offline.
+"""Keep the regression suite offline and able to exit.
 
-The CI step is named "Run offline regression tests with pytest", but nothing
-enforced it. A test that forgets to script a model reply does not fail fast: it
-opens a real socket to the configured provider host and waits out the request
-timeout (twice, because a transient failure is retried). Without egress that
-looks like an ordinary failure; on a runner with open egress the same leak
-turns the whole suite into a 20-minute hang that the job timeout kills. That is
-exactly how run 46402094408 died: step 11 was cancelled at the 20-minute mark
-while every local run finishes in under five.
+Two process-wide behaviours of the application need teardown in a test process:
 
-The guard below turns the leak into an immediate, named failure: any attempt to
-resolve or connect to a non-loopback host raises with the offending address, so
-the missing fake is obvious in seconds.
+1. **Network.** The CI step is named "Run offline regression tests with
+   pytest", but nothing enforced it. A test that forgets to script a model
+   reply opens a real socket to the configured provider host and waits out the
+   request timeout, twice, because a transient failure is retried.
+2. **Worker threads.** ``DatabaseBroker`` (``gamas_bot.db_broker``) caches one
+   ``Database`` per file for the life of the process. Each ``aiosqlite``
+   connection owns a **non-daemon** worker thread, so a broker entry that is
+   never closed keeps the interpreter alive after the last test: ``unittest``
+   prints its summary, then the process hangs in ``threading._shutdown``
+   forever. On CI that is the whole job, cancelled at the 20-minute timeout.
+
+The autouse fixture refuses non-loopback resolve/connect; the session-finish
+hook closes the broker so the interpreter can always exit.
 """
 
 from __future__ import annotations
@@ -82,3 +85,33 @@ def _offline_suite(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(socket, "create_connection", guarded_create_connection)
     monkeypatch.setattr(socket, "getaddrinfo", guarded_getaddrinfo)
     yield
+
+
+@pytest.fixture(autouse=True)
+def _release_shared_broker():
+    """Drop the process-wide connection broker after each test.
+
+    ``make_wsgi_app`` requests go through ``get_broker().run(...)``, which opens
+    a ``Database`` on a private event loop thread. Nothing in the application
+    closes it for a test process, and its ``aiosqlite`` worker thread is
+    non-daemon, so leaving it open is enough to hang the interpreter after the
+    run. Closing it per test also keeps databases independent between tests.
+    """
+    yield
+    try:
+        from gamas_bot.db_broker import reset_broker
+
+        reset_broker()
+    except Exception:  # pragma: no cover - teardown must never fail a test
+        pass
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_sessionfinish(session, exitstatus):  # noqa: ARG001
+    """Last-resort close so a leaked broker can never block interpreter exit."""
+    try:
+        from gamas_bot.db_broker import reset_broker
+
+        reset_broker()
+    except Exception:  # pragma: no cover
+        pass
