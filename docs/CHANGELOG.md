@@ -4,6 +4,19 @@ Short, operator-relevant history. Detailed patches remain in Git history.
 
 ## Unreleased
 
+**Booklet verification no longer pays the same cost per section.** The
+deterministic evidence scan re-tokenized every sentence of a section's source
+scope for every claim and then again for the excerpt, so a long booklet spent
+seconds of event-loop time in quadratic work (≈27 s for an 80-section booklet on
+the reference host, before any provider call). Each sentence is now folded once,
+and sections that cite the identical source span share one analysis; findings,
+severities, scores and excerpts are byte-identical (checked against the previous
+output). When `NOTE_COMPILE=true`, the per-chapter outline requests of the
+editorial pass now run concurrently under the existing provider semaphore
+instead of one after another; the final outline still waits for every chapter
+and booklet order is restored from the input, so the edit acceptance gate sees
+the same artifact.
+
 **Booklet delivery buttons.** PDF and Word booklet results now include
 «🤝 دعوت دوستان». It opens the referral screen in a separate message, leaving
 the downloads in place. Bot messages no longer include a Mini App launch button;

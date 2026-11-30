@@ -1,6 +1,7 @@
 """Offline regressions for lossless merge and bounded edit-only synthesis."""
 from __future__ import annotations
 
+import asyncio
 import json
 import unittest
 from dataclasses import replace
@@ -223,3 +224,67 @@ class BookletSynthesisTests(unittest.IsolatedAsyncioTestCase):
         ):
             self.assertIn(line, n.COMPILE_SYSTEM_PROMPT)
             self.assertNotIn(line, n.edit_system_prompt())
+
+
+class ChapterOutlineConcurrencyTests(unittest.IsolatedAsyncioTestCase):
+    """Chapter outlines are independent: they overlap, and order is preserved."""
+
+    async def test_chapter_outlines_run_concurrently_and_keep_chapter_order(self):
+        document = NormalizedDocument.from_source_text(
+            "\n\n".join(f"# بخش {index}\nشرح علمی بخش {index}." for index in range(3))
+        )
+        plan = plan_from_document(document)
+        self.assertEqual(len(plan.topics), 3)
+        # A draft above the compile character budget and the per-call budget keeps
+        # the editorial pass in its chapter phase instead of one "whole" request.
+        body = "شرح علمی بخش با جزئیات کافی برای ویرایش ساختاری. " * 12
+        # Distinct extras keep the per-chapter manifests textually different:
+        # a stub that merely echoed the first section's fields would hide an
+        # ordering regression behind same-length requests.
+        sections = tuple(
+            n.NoteSection(
+                heading=topic.title, paragraphs=(f"{body} بخش {index}.",),
+                key_points=(f"نکتهٔ بخش {index}.",), bullets=(f"مورد {index} برای مرور.",),
+                callouts=(n.NoteCallout("نکته", f"یادآوری {index} برای این بخش."),),
+                topic_id=topic.id, parent_topic_id=topic.parent_id, section_id=f"section-{index}",
+                source_block_ids=topic.unit_ids,
+            )
+            for index, topic in enumerate(plan.topics)
+        )
+        baseline = n.StructuredNotes(title="مرور بخش‌ها", sections=sections)
+        router = n.SectionWriter(make_settings(note_compile=True, note_compile_max_chars=900), object())
+
+        in_flight = 0
+        peak = 0
+        seen: list[dict] = []
+
+        async def complete(_session, _settings, *, system, user, **kwargs):
+            nonlocal in_flight, peak
+            request = json.loads(user)
+            in_flight += 1
+            peak = max(peak, in_flight)
+            try:
+                seen.append(request)
+                await asyncio.sleep(0.02)
+            finally:
+                in_flight -= 1
+            if request["level"] == "chapter":
+                first = request["sections"][0]
+                return {"summaries": [{"id": first["id"], "quotes": [first["highlight"]]}]}
+            return {"title": "مرور بخش‌ها"}
+
+        # `self.router.semaphore` bounds the map phase; a production compile
+        # reuses the per-job slot. Give this isolated check the same width.
+        router.semaphore = asyncio.Semaphore(3)
+        with mock.patch.object(n, "complete_json", complete):
+            result = await n.synthesize_booklet(baseline, plan, document, router)
+
+        levels = [request["level"] for request in seen]
+        # The over-budget "whole" request falls back to topic groups, then each
+        # chapter is outlined against its own complete manifest, then one final
+        # outline sees every chapter.
+        self.assertEqual(levels.count("chapter"), 3)
+        self.assertEqual(levels[-1], "final")
+        self.assertGreaterEqual(peak, 2)
+        self.assertEqual([section.section_id for section in result.sections],
+                         [section.section_id for section in sections])

@@ -249,12 +249,39 @@ def _text_items(section: n.NoteSection):
             yield f"tables[{i}].rows[{j}]", " | ".join(row)
 
 
+class _SentenceIndex:
+    """Source sentences with their content words folded once.
+
+    ``_section_evidence`` asked ``_closest`` for every claim against the same
+    sentence list, so an 80-section booklet re-tokenized the whole evidence
+    scope hundreds of times (O(claims × sentences) tokenization). Folding each
+    sentence once keeps every candidate word set, and the ordering is fixed at
+    construction, so the chosen sentence is bit-identical.
+    """
+
+    __slots__ = ("sentences", "words")
+
+    def __init__(self, sentences: Sequence[str]) -> None:
+        self.sentences = tuple(sentences)
+        self.words = tuple(content_words(text) for text in self.sentences)
+
+    def closest(self, assertion: str) -> str:
+        words = content_words(assertion)
+        if not words:
+            return ""
+        # The original scan scored candidates by the *same* folded word sets and
+        # kept the first best one; only the fold count changes here.
+        best = ""
+        best_shared = 0
+        for sentence, sentence_words in zip(self.sentences, self.words, strict=True):
+            shared = len(words & sentence_words)
+            if shared > best_shared:
+                best, best_shared = sentence, shared
+        return best
+
+
 def _closest(assertion: str, sentences: Sequence[str]) -> str:
-    words = content_words(assertion)
-    if not words:
-        return ""
-    best = max(sentences, key=lambda text: len(words & content_words(text)), default="")
-    return best if words & content_words(best) else ""
+    return _SentenceIndex(sentences).closest(assertion)
 
 
 _MARKDOWN_TABLE_ALIGNMENT = re.compile(r":?-{3,}:?")
@@ -295,21 +322,58 @@ def _verbatim_table_fields(tables: Sequence[n.NoteTable], text: str) -> set[str]
     }
 
 
-def _section_evidence(section: n.NoteSection, index: int, scope: _Evidence, *, semantic: bool, deep_tables: bool,
-                      strict: bool = True) -> tuple[list[_Finding], int, int]:
-    """Hard signal checks are local; only ambiguous claims need reasoning."""
-    result: list[_Finding] = []
-    text = n.instructional_source_text(scope.text)
-    source_signals = _signals(text)
-    source_word_values = extract_number_word_values(text)
+@dataclass(frozen=True, slots=True)
+class _ScopeFacts:
+    """One evidence scope, analysed once.
+
+    A cited section and its neighbours can share the same source span, and the
+    analysis below (signals, sentences, templates, literal sentences) depends
+    only on that text, so the per-section analysis was repeated for every
+    neighbour of the same span. The memo in ``_inspect`` hands one analysis to
+    every section that owns the identical scope text.
+    """
+
+    source_signals: set[Signal]
+    source_word_values: frozenset[str]
+    sentences: tuple[str, ...]
+    sentence_index: _SentenceIndex
+    literal_sentences: set[str]
+    templates: dict[str, list[tuple[Signal, ...]]]
+
+
+def _scope_facts(text: str) -> _ScopeFacts:
     sentences = tuple(_sentences(text))
-    literal_sentences = {_literal(sentence) for sentence in sentences}
-    exact_table_fields = _verbatim_table_fields(section.all_tables, text)
     templates: dict[str, list[tuple[Signal, ...]]] = defaultdict(list)
     for source_sentence in sentences:
         template, signals = _number_template(source_sentence)
         if signals:
             templates[template].append(signals)
+    return _ScopeFacts(
+        source_signals=_signals(text),
+        source_word_values=extract_number_word_values(text),
+        sentences=sentences,
+        sentence_index=_SentenceIndex(sentences),
+        literal_sentences={_literal(sentence) for sentence in sentences},
+        templates=templates,
+    )
+
+
+def _section_evidence(section: n.NoteSection, index: int, scope: _Evidence, *, semantic: bool, deep_tables: bool,
+                      strict: bool = True, memo: dict[str, _ScopeFacts] | None = None) -> tuple[list[_Finding], int, int]:
+    """Hard signal checks are local; only ambiguous claims need reasoning."""
+    result: list[_Finding] = []
+    text = n.instructional_source_text(scope.text)
+    facts = memo.get(scope.text) if memo is not None else None
+    if facts is None:
+        facts = _scope_facts(text)
+        if memo is not None:
+            memo[scope.text] = facts
+    source_signals = facts.source_signals
+    source_word_values = facts.source_word_values
+    sentence_index = facts.sentence_index
+    literal_sentences = facts.literal_sentences
+    exact_table_fields = _verbatim_table_fields(section.all_tables, text)
+    templates = facts.templates
     checked = passed = 0
     for field, item in _text_items(section):
         for claim in _sentences(item):
@@ -350,7 +414,7 @@ def _section_evidence(section: n.NoteSection, index: int, scope: _Evidence, *, s
                     severity = "critical" if is_hard else "medium"
                     result.append(_issue(code, severity, "A stated measurement or date does not match the local source evidence.",
                                          section=section, index=index, evidence=scope, field=field, assertion=claim,
-                                         excerpt=_closest(claim, sentences)))
+                                         excerpt=sentence_index.closest(claim)))
             elif direct:
                 checked += 1
                 passed += 1
@@ -359,7 +423,7 @@ def _section_evidence(section: n.NoteSection, index: int, scope: _Evidence, *, s
             technical = bool(numbers or _SEMANTIC_RELATION.search(claim)) or field.startswith(("definitions[", "steps["))
             if (semantic and not direct and not contextual_support and (clinical or technical)
                     and not any(issue.field == field and issue.assertion == claim for issue in result)):
-                closest = _closest(claim, sentences)
+                closest = sentence_index.closest(claim)
                 if closest and len(content_words(claim)) >= 2:
                     checked += 1
                     result.append(_issue("semantic_unverified", "high" if clinical or numbers else "medium",
@@ -415,6 +479,7 @@ def _inspect(notes: n.StructuredNotes, source: _Source, *, strict: bool = True,
     structural(any(item.strip() for item in notes.final_review), _issue("missing_final_review", "medium", "Final review is empty."))
     for violation in n.booklet_output_violations(notes):
         structural(False, _issue(violation, "high", "Booklet contains source metadata instead of instructional structure."))
+    scope_facts: dict[str, _ScopeFacts] = {}
     topics: dict[str, list[tuple[int, n.NoteSection]]] = defaultdict(list)
     seen_content: set[tuple] = set()
     section_ids: set[str] = set()
@@ -467,7 +532,8 @@ def _inspect(notes: n.StructuredNotes, source: _Source, *, strict: bool = True,
                 other = aliases.setdefault(key_term, spelling)
                 if other != spelling:
                     findings.append(here("terminology_inconsistency", "medium", "The same term has different English equivalents in the same topic."))
-        local, total, good = _section_evidence(section, index, scope, semantic=semantic, deep_tables=strict, strict=strict)
+        local, total, good = _section_evidence(section, index, scope, semantic=semantic, deep_tables=strict,
+                                               strict=strict, memo=scope_facts)
         findings.extend(local)
         evidence_total += total
         evidence_good += good

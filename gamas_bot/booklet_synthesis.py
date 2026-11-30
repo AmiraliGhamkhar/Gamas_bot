@@ -466,10 +466,14 @@ async def synthesize_booklet(
             return group, basis.title
 
     # Chapter/global levels see an explicit, complete ID manifest rather than
-    # a silently shortened version of an over-budget booklet body.
-    chapters: list[_Entry] = []
-    for _, iterator in groupby(entries, key=lambda item: item.chapter):
-        chapter, _ = await outline(list(iterator), "chapter")
-        chapters.extend(chapter)
+    # a silently shortened version of an over-budget booklet body. Each chapter
+    # is an independent request over its own sections, so they run in one
+    # gather, bounded by the shared provider semaphore; `editor.request`
+    # assigns the request IDs synchronously before its first await, which keeps
+    # the reserved final-outline budget deterministic. Booklet order is restored
+    # from the input sequence, never from completion order.
+    chapter_groups = [list(iterator) for _, iterator in groupby(entries, key=lambda item: item.chapter)]
+    outcomes = await asyncio.gather(*(outline(group, "chapter") for group in chapter_groups))
+    chapters = [entry for group, _ in outcomes for entry in group]
     entries, title = await outline(chapters, "final")
     return _candidate(basis, entries, title, editor.rejected, document, router)
