@@ -449,14 +449,14 @@ gamas_bot/booklet/
   __init__.py          the public surface (lazily resolved, no import cycle)
   coverage.py          the source-coverage invariant (pure)
   limits.py            the limit taxonomy
+  models.py            the booklet data model (canonical; notes.py re-exports)
   outline.py           Global Outline -> OutlinePlan + CoverageMap
   pipeline.py          generate() -- the single orchestration entry point
-  repair.py            bounded iterative repair + require_full_coverage
-  verification.py      diagnose() -- the seven verification questions
-  models.py            compatibility re-exports of the booklet models
   planning.py          compatibility re-exports of the planning surface
+  repair.py            bounded iterative repair + require_full_coverage
   section_writer.py    compatibility re-exports of the section writer
   synthesis.py         compatibility re-exports of the synthesis surface
+  verification.py      diagnose() -- the seven verification questions
   evidence/            the evidence stack, split by responsibility
     signals.py         hard-fact extraction + normalisation primitives
     source_evidence.py the source index
@@ -467,12 +467,16 @@ gamas_bot/booklet/
     quality.py         tables, tips and the combined verdict
 ```
 
-The canonical implementations stay where they were (`gamas_bot/notes.py`,
+The canonical implementations stay where they were (`gamas_bot/notes.py` for
+the prompts, the merge, the repair document and the fallback,
 `document_model.py`, `semantic_segments.py`, `note_planning.py`,
 `booklet_outline.py`, `booklet_synthesis.py`, `booklet_verification.py`). The
 modules above either implement new behaviour (coverage, limits, outline,
-pipeline, repair, verification) or re-export the canonical ones so the
-pipeline has one import surface.
+pipeline, repair, verification, the data model) or re-export the canonical
+ones so the pipeline has one import surface.
+
+`gamas_bot/notes_evidence.py` likewise stays as a compatibility facade over
+`gamas_bot/booklet/evidence/`.
 
 ---
 
