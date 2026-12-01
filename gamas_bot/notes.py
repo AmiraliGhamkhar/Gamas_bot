@@ -3935,6 +3935,7 @@ async def _structure_booklet(
     on_stage: StageCallback | None = None,
     section_checkpoint: SectionCheckpoint | None = None,
     on_section_checkpoint: CheckpointCallback | None = None,
+    max_repair_rounds: int | None = None,
 ) -> StructuredNotes:
     """Map-reduce a prepared LLM document into one structured booklet.
 
@@ -4083,7 +4084,8 @@ async def _structure_booklet(
 
     from .booklet_verification import verify_and_repair
 
-    async def finish_and_synthesize(draft: StructuredNotes, *, allow_repair: bool = True) -> StructuredNotes:
+    async def finish_and_synthesize(draft: StructuredNotes, *, allow_repair: bool = True,
+                                    max_repair_rounds: int | None = None) -> StructuredNotes:
         await notify("validating")
 
         async def edit(baseline: StructuredNotes) -> StructuredNotes:
@@ -4122,7 +4124,8 @@ async def _structure_booklet(
                     and compile_enabled and await needs_editorial_pass())
         verified = await verify_and_repair(with_provenance(draft), normalized, plan, writer,
                                            allow_repair=allow_repair and has_healthy,
-                                           before_verify=edit if can_edit else None)
+                                           before_verify=edit if can_edit else None,
+                                           max_repair_rounds=max_repair_rounds)
         return with_provenance(verified)
 
     if len(units) == 1:
@@ -4165,6 +4168,7 @@ async def structure_document(
     on_incomplete: IncompleteCallback | None = None,
     section_checkpoint: SectionCheckpoint | None = None,
     on_section_checkpoint: CheckpointCallback | None = None,
+    max_repair_rounds: int | None = None,
 ) -> StructuredNotes:
     """Produce a booklet, then report whether it is complete.
 
@@ -4189,7 +4193,7 @@ async def structure_document(
             normalized, settings, session,
             mode=mode, presentation=presentation, on_merged=on_merged,
             source_locators=source_locators, on_stage=on_stage, section_checkpoint=section_checkpoint,
-            on_section_checkpoint=on_section_checkpoint,
+            on_section_checkpoint=on_section_checkpoint, max_repair_rounds=max_repair_rounds,
         )
         notes = ensure_structured_booklet(notes, normalized.text)
         telemetry.record_result(notes)
@@ -4449,6 +4453,7 @@ async def structure_transcript(
     on_incomplete: IncompleteCallback | None = None,
     section_checkpoint: SectionCheckpoint | None = None,
     on_section_checkpoint: CheckpointCallback | None = None,
+    max_repair_rounds: int | None = None,
 ) -> StructuredNotes:
     """Transcript text (the cleaned LLM document) → structured notes."""
     return await structure_document(
@@ -4457,6 +4462,7 @@ async def structure_transcript(
         settings, session, mode=mode, presentation=False,
         on_merged=on_merged, on_stage=on_stage, on_incomplete=on_incomplete,
         section_checkpoint=section_checkpoint, on_section_checkpoint=on_section_checkpoint,
+        max_repair_rounds=max_repair_rounds,
     )
 
 
@@ -4473,6 +4479,7 @@ async def structure_presentation(
     on_incomplete: IncompleteCallback | None = None,
     section_checkpoint: SectionCheckpoint | None = None,
     on_section_checkpoint: CheckpointCallback | None = None,
+    max_repair_rounds: int | None = None,
 ) -> StructuredNotes:
     """Slide outline + narration transcript → structured notes."""
     resolved_document = (
@@ -4490,4 +4497,5 @@ async def structure_presentation(
         on_stage=on_stage,
         on_incomplete=on_incomplete, section_checkpoint=section_checkpoint,
         on_section_checkpoint=on_section_checkpoint,
+        max_repair_rounds=max_repair_rounds,
     )

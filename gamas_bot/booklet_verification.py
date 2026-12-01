@@ -680,6 +680,28 @@ _SEMANTIC_PROMPT = """بررسی کنید آیا شاهد دقیقاً ادعا 
 _REPAIRABLE = frozenset({"number_mismatch", "unit_mismatch", "date_mismatch", "unsupported_term", "unsupported_claim",
                          "unsupported_table", "semantic_contradiction", "missing_number", "missing_date", "missing_term",
                          "missing_topic", "missing_source_block", "missing_dimension"})
+
+#: Hard safety limit on the number of verify/repair iterations inside
+#: :func:`verify_and_repair`. Each round repairs *every* actionable node, so a
+#: single extra round is usually enough; this cap only prevents an infinite or
+#: runaway loop when a provider keeps returning unrepairable output.
+MAX_REPAIR_ROUNDS = 8
+
+#: Default number of repair rounds when a caller does not specify one. Kept well
+#: below :data:`MAX_REPAIR_ROUNDS` so normal booklets converge quickly.
+DEFAULT_REPAIR_ROUNDS = 4
+
+
+def _repair_needed(report: "VerificationReport") -> bool:
+    """Whether the verification report still holds actionable coverage/factual gaps."""
+    if report.passed:
+        return False
+    return any(
+        issue.code in _REPAIRABLE or issue.code.startswith("missing_")
+        for issue in report.issues
+    )
+
+
 _ROOT_FIELD = re.compile(r"^(\w+)\[(\d+)\]")
 _TABLE_ROW = re.compile(r"^tables\[(\d+)\]\.rows\[(\d+)\]")
 
@@ -1110,8 +1132,20 @@ def with_report(notes: n.StructuredNotes, report: VerificationReport, *, strict:
 
 async def verify_and_repair(notes: n.StructuredNotes, document: NormalizedDocument, plan: ContentPlan,
                             router: n.SectionWriter, *, allow_repair: bool = True,
-                            before_verify: Callable[[n.StructuredNotes], Awaitable[n.StructuredNotes]] | None = None) -> n.StructuredNotes:
-    """Verify, visit each selected node once, then verify the retained output."""
+                            before_verify: Callable[[n.StructuredNotes], Awaitable[n.StructuredNotes]] | None = None,
+                            max_repair_rounds: int | None = None) -> n.StructuredNotes:
+    """Verify, then iteratively repair until no actionable gaps remain or rounds end.
+
+    Each iteration is one verify/repair/verify cycle. A single repair pass
+    already visits every identified node once, so the loop mainly catches
+    *residual* gaps that only become visible after a prior repair (for example a
+    coverage gap that a later pass can restore from quoted source). The number of
+    rounds is bounded by :data:`MAX_REPAIR_ROUNDS` (a hard safety limit) and by
+    ``max_repair_rounds`` when supplied.
+
+    With the default ``max_repair_rounds=None`` the function runs exactly one
+    cycle, preserving the historical single-pass behaviour for existing callers.
+    """
     run = _VerificationRun(_Source(document, plan), router)
     if before_verify is not None:
         # Progressive delivery and editorial input get a deterministic preflight.
@@ -1136,11 +1170,21 @@ async def verify_and_repair(notes: n.StructuredNotes, document: NormalizedDocume
         telemetry = current_telemetry()
         if telemetry is not None:
             telemetry.note("verification_pre_gate", pre_gate)
-    initial = await run.check(notes, reason=allow_semantic)
-    edited, changed = await run.repair(notes, initial) if allow_repair else (notes, False)
-    if changed:
-        edited = replace(edited, quality_state=n.QUALITY_REPAIRED if edited.quality_state == n.QUALITY_VERIFIED else edited.quality_state)
-    current = await run.check(edited, reason=allow_semantic) if changed else initial
+    rounds = 1 if max_repair_rounds is None else max(1, min(int(max_repair_rounds), MAX_REPAIR_ROUNDS))
+    draft = notes
+    edited = notes
+    current: _Check | None = None
+    for _round in range(rounds):
+        initial = await run.check(draft, reason=allow_semantic)
+        edited, changed = await run.repair(draft, initial) if allow_repair else (draft, False)
+        if changed:
+            edited = replace(edited, quality_state=n.QUALITY_REPAIRED if edited.quality_state == n.QUALITY_VERIFIED else edited.quality_state)
+        current = await run.check(edited, reason=allow_semantic) if changed else initial
+        if not _repair_needed(current.report):
+            break
+        # Another round may still close residual gaps. The editorial preflight
+        # already ran once above and must not run again.
+        draft = edited
     safe, withheld = _localize_unsafe(edited, current, run.source, strict=run.strict,
                                       fallback=router.settings.note_enable_deterministic_fallback)
     if not safe.sections:

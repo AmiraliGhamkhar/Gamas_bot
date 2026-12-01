@@ -141,6 +141,15 @@ DEFAULT_NOTE_PACK_TARGET_CHARS = 20000
 #: and stays within OpenRouter (131,072) and AvalAI (393,216) caps so packed
 #: multi-topic responses do not hit ``finish_reason=length``.
 DEFAULT_NOTE_MAX_OUTPUT_TOKENS = 65536
+#: Maximum number of verify/repair iterations the booklet pipeline may run when
+#: residual coverage/factual gaps remain after the first pass. Bounded by
+#: ``MAX_REPAIR_ROUNDS`` in ``booklet_verification`` (hard safety limit).
+#:
+#: The default is ``1``: one verify/repair/verify cycle, i.e. the historical
+#: single-pass behaviour, where the repair pass already visits *every*
+#: actionable node. Raise the value to let the pipeline re-verify and repair
+#: again while residual gaps remain (each extra round costs provider calls).
+DEFAULT_NOTE_MAX_REPAIR_ROUNDS = 1
 #: Wall-clock deadline of one note request, in seconds. A hung provider must
 #: not inherit the STT job's multi-hour read timeout — but the deadline must
 #: still be long enough for a packed request's output to be produced by a slow
@@ -751,6 +760,9 @@ class Settings:
     #: -1 visits every identified node once; 0 disables repair; a positive
     #: value limits the total number of node-repair requests per booklet.
     note_max_repair_attempts: int = -1
+    #: Maximum verify/repair iterations per booklet (see DEFAULT_NOTE_MAX_REPAIR_ROUNDS).
+    #: Bounded by the hard MAX_REPAIR_ROUNDS cap in booklet_verification.
+    note_max_repair_rounds: int = DEFAULT_NOTE_MAX_REPAIR_ROUNDS
     #: Construct a local source-preserving StructuredNotes artifact when every
     #: eligible LLM route for a chunk (or the sole chunk) has failed.
     note_enable_deterministic_fallback: bool = True
@@ -1436,6 +1448,9 @@ def from_env(env_file: str | None = None) -> Settings:
         note_completeness_fill=_env_bool("NOTE_COMPLETENESS_FILL", True),
         note_max_repair_attempts=_env_int(
             "NOTE_MAX_REPAIR_ATTEMPTS", -1, minimum=-1, maximum=10000
+        ),
+        note_max_repair_rounds=_env_int(
+            "NOTE_MAX_REPAIR_ROUNDS", DEFAULT_NOTE_MAX_REPAIR_ROUNDS, minimum=1, maximum=64
         ),
         note_enable_deterministic_fallback=_env_bool(
             "NOTE_ENABLE_DETERMINISTIC_FALLBACK", True
