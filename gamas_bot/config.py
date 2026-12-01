@@ -709,6 +709,8 @@ class Settings:
     # --- Learning loop (quiz) ----------------------------------------------
     #: Credit (seconds) charged per generated quiz question, before generation.
     quiz_cost_seconds_per_question: int = 60
+    #: Credit (seconds) charged per estimated page in Office exports.
+    office_cost_seconds_per_page: int = 900
     #: An active quiz untouched for longer is lazily expired on the next start.
     quiz_max_active_hours: int = 6
     #: Per-user cap on quiz sessions created in any rolling hour.
@@ -1625,6 +1627,9 @@ def from_env(env_file: str | None = None) -> Settings:
         bot_username=_env("BOT_USERNAME", "Gamas_jozveh_bot").strip().lstrip("@"),
         quiz_cost_seconds_per_question=_env_int(
             "QUIZ_COST_SECONDS_PER_QUESTION", 60, minimum=1, maximum=86_400
+        ),
+        office_cost_seconds_per_page=_env_int(
+            "OFFICE_COST_SECONDS_PER_PAGE", 900, minimum=0, maximum=86_400
         ),
         quiz_max_active_hours=_env_int(
             "QUIZ_MAX_ACTIVE_HOURS", 6, minimum=1, maximum=168

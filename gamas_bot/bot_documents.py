@@ -445,7 +445,7 @@ class DocumentOfficeWorkflowMixin:
         return [
             [
                 Button.inline(
-                    "🎓 جزوهٔ علمی کامل (PDF + Word + HTML)",
+                    "📘 جزوهٔ کامل — Word + PDF",
                     b"office:fmt:booklet",
                 )
             ],
@@ -513,20 +513,34 @@ class DocumentOfficeWorkflowMixin:
             self._office_session_keyboard(),
         )
 
+    @staticmethod
+    def _office_estimate_pages(text: str) -> int:
+        length = len((text or "").strip())
+        if length <= 0:
+            return 0
+        return max(1, (length + 1799) // 1800)
+
+    def _office_credit_cost(self, text: str) -> tuple[int, int]:
+        pages = self._office_estimate_pages(text)
+        per_page = max(0, int(self.settings.office_cost_seconds_per_page))
+        return pages, pages * per_page
+
     async def _office_show_formats(self, event: Any, user_id: int) -> None:
         session = self._office_get_session(user_id)
         if session is None or not session.text.strip():
             await self._ack(  # type: ignore[attr-defined]
-                event, "ابتدا متن یا یک فایل متنی به آفیس رایگان بفرستید.", alert=True
+                event, "ابتدا متن یا یک فایل متنی به آفیس بفرستید.", alert=True
             )
             return
         session.updated_at = self.deps.monotonic()
+        pages, cost = self._office_credit_cost(session.text)
         await self._edit_or_reply(  # type: ignore[attr-defined]
             event,
             "قالب خروجی را انتخاب کنید. متن کامل سند در خروجی می‌ماند؛ "
             "برای Excel/PowerPoint اگر محدودیت ساختاری وجود داشته باشد، پیام روشن می‌گیرید و محتوا کوتاه نمی‌شود.\n\n"
             f"عنوان: {session.title or 'از متن انتخاب می‌شود'} | "
-            f"{to_persian_digits(len(session.text))} نویسه",
+            f"{to_persian_digits(len(session.text))} نویسه (~{to_persian_digits(pages)} صفحه)\n"
+            f"💳 هزینه: {to_persian_digits(cost)} اعتبار ({to_persian_digits(self.settings.office_cost_seconds_per_page)} اعتبار به ازای هر صفحه)",
             self._office_format_keyboard(),
         )
 
@@ -571,7 +585,7 @@ class DocumentOfficeWorkflowMixin:
         async def operation() -> None:
             progress = await WorkProgress.start(
                 event,
-                headline="🗂 آفیس رایگان",
+                headline="🗂 آفیس",
                 done_headline="✅ فایل متنی افزوده شد",
                 stage="دریافت فایل متنی",
                 detail="فایل بررسی می‌شود و به متن شما افزوده می‌شود…",
@@ -948,7 +962,7 @@ class DocumentOfficeWorkflowMixin:
         delivered = 0
         progress = WorkProgress.for_editor(
             lambda text: self._edit(event, text, []),  # type: ignore[attr-defined]
-            headline="🗂 آفیس رایگان",
+            headline="🗂 آفیس",
             done_headline="✅ فایل آماده شد",
             submission_id=None,
         )
