@@ -26,8 +26,6 @@ built from the template in ``assets/review_sheet/skeleton.html``:
 from __future__ import annotations
 
 import base64
-import hashlib
-import html
 import re
 from dataclasses import dataclass
 from functools import lru_cache
@@ -37,6 +35,11 @@ from typing import Final
 from .config import PROJECT_DIR
 from .document.rtl import parse_emphasis_spans, strip_emphasis_markers
 from .docx_export import sanitize_filename_part
+from .html_security import (
+    content_security_policy,
+    escape_html,
+)
+from .html_security import script_hash as script_hash
 from .notes import QUALITY_VERIFIED
 from .pdf_common import BOLD_FILE, REGULAR_FILE, find_font
 from .progress import to_persian_digits
@@ -108,15 +111,6 @@ class SkeletonParts:
     script_body: str
 
 
-def _digest(text: str) -> str:
-    return "sha256-" + base64.b64encode(hashlib.sha256(text.encode("utf-8")).digest()).decode("ascii")
-
-
-def script_hash(script_body: str) -> str:
-    """The CSP source expression for an inline script block."""
-    return "'" + _digest(script_body) + "'"
-
-
 def _skeleton_path() -> Path:
     for base in (PROJECT_DIR / "assets" / "review_sheet", Path.cwd() / "assets" / "review_sheet"):
         path = base / SKELETON_NAME
@@ -161,19 +155,8 @@ def _font_face(weight: int, filename: str) -> str:
     )
 
 
-def content_security_policy(script_body: str) -> str:
-    """The CSP: one pinned script, inline styles, no network, data fonts only."""
-    return (
-        "default-src 'none'; "
-        "style-src 'unsafe-inline'; "
-        f"script-src {script_hash(script_body)}; "
-        "font-src data:; img-src data:; "
-        "base-uri 'none'; form-action 'none'; object-src 'none'; frame-ancestors 'none'"
-    )
-
-
 def _esc(value: object) -> str:
-    return html.escape(str(value), quote=True)
+    return escape_html(value)
 
 
 def _clean(value: object) -> str:

@@ -10,17 +10,20 @@ The deliverable is a single, self-contained Persian RTL HTML file with:
 from __future__ import annotations
 
 import base64
-import html
-import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, Final, Literal
 
 from .docx_export import sanitize_filename_part
+from .html_security import (
+    content_security_policy,
+    escape_html,
+    safe_json_for_script,
+)
+from .html_security import script_hash as script_hash
 from .pdf_common import find_font
 from .progress import to_persian_digits
-from .review_sheet_html import script_hash
 
 LearningHtmlKind = Literal["quiz"]
 
@@ -62,29 +65,16 @@ def _embedded_font_css() -> str:
 
 def learning_html_csp(script_body: str) -> str:
     """Strict offline CSP pinning the single deterministic inline script."""
-    return (
-        "default-src 'none'; "
-        "style-src 'unsafe-inline'; "
-        f"script-src {script_hash(script_body)}; "
-        "font-src data:; img-src data:; "
-        "base-uri 'none'; form-action 'none'; object-src 'none'; frame-ancestors 'none'"
-    )
+    return content_security_policy(script_body)
 
 
 def _safe_json_for_script(payload: dict[str, Any]) -> str:
     """Serialize JSON safely for embedding inside a ``<script>`` tag."""
-    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-    return (
-        raw.replace("<", "\\u003c")
-        .replace(">", "\\u003e")
-        .replace("&", "\\u0026")
-        .replace("\u2028", "\\u2028")
-        .replace("\u2029", "\\u2029")
-    )
+    return safe_json_for_script(payload)
 
 
 def _esc(value: object) -> str:
-    return html.escape(str(value), quote=True)
+    return escape_html(value)
 
 
 def _clean_text(value: object, *, limit: int = 2000) -> str:

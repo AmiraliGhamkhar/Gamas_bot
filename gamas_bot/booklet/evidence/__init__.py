@@ -207,7 +207,11 @@ def verify_semantics(
     *,
     source_index: SourceEvidenceIndex | None = None,
 ) -> tuple[ClaimEvidence, ...]:
-    """Verify every prose claim in the notes against the source sentences."""
+    """Verify every prose claim in the notes against the source sentences.
+
+    Only *unsupported* claims are returned: an empty tuple means every checked
+    sentence found source vocabulary.
+    """
     return prose_claim_evidence(source, notes, source_index=source_index)
 
 
@@ -224,9 +228,7 @@ def verify_all(
         source, notes, source_index=idx
     )
     claims = prose_claim_evidence(source, notes, source_index=idx)
-    unsupported = tuple(
-        claim.sentence for claim in claims if not claim.supported
-    )
+    unsupported = tuple(claim.claim for claim in claims)
     return EvidenceVerdict(
         coverage=sentence_coverage(source, notes, source_index=idx),
         numeric=audit,

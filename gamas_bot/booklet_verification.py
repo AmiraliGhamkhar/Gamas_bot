@@ -1171,20 +1171,25 @@ async def verify_and_repair(notes: n.StructuredNotes, document: NormalizedDocume
         if telemetry is not None:
             telemetry.note("verification_pre_gate", pre_gate)
     rounds = 1 if max_repair_rounds is None else max(1, min(int(max_repair_rounds), MAX_REPAIR_ROUNDS))
-    draft = notes
-    edited = notes
-    current: _Check | None = None
-    for _round in range(rounds):
+
+    async def _cycle(draft: n.StructuredNotes) -> tuple[n.StructuredNotes, _Check]:
+        """One verify/repair/verify cycle over every actionable node."""
         initial = await run.check(draft, reason=allow_semantic)
-        edited, changed = await run.repair(draft, initial) if allow_repair else (draft, False)
+        candidate, changed = await run.repair(draft, initial) if allow_repair else (draft, False)
         if changed:
-            edited = replace(edited, quality_state=n.QUALITY_REPAIRED if edited.quality_state == n.QUALITY_VERIFIED else edited.quality_state)
-        current = await run.check(edited, reason=allow_semantic) if changed else initial
-        if not _repair_needed(current.report):
-            break
+            candidate = replace(candidate, quality_state=n.QUALITY_REPAIRED if candidate.quality_state == n.QUALITY_VERIFIED else candidate.quality_state)
+        check = await run.check(candidate, reason=allow_semantic) if changed else initial
+        return candidate, check
+
+    draft = notes
+    edited, current = await _cycle(draft)
+    remaining = rounds - 1
+    while remaining > 0 and _repair_needed(current.report):
         # Another round may still close residual gaps. The editorial preflight
         # already ran once above and must not run again.
         draft = edited
+        edited, current = await _cycle(draft)
+        remaining -= 1
     safe, withheld = _localize_unsafe(edited, current, run.source, strict=run.strict,
                                       fallback=router.settings.note_enable_deterministic_fallback)
     if not safe.sections:

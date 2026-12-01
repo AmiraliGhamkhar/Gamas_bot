@@ -139,7 +139,7 @@ def _unit_ranges_from_metadata(
     except (TypeError, ValueError):
         return ()
     ranges: list[SourceRange] = []
-    for unit in payload.get("units", ()):  # type: ignore[union-attr]
+    for unit in payload.get("units", ()):
         try:
             start = int(unit["start"])
             end = int(unit["end"])
@@ -170,7 +170,7 @@ def build_outline_plan(
         by_id[f"u{rng.start}-{rng.end}"] = rng
 
     entries: list[OutlineEntry] = []
-    for chapter in outline.get("chapters", ()):  # type: ignore[union-attr]
+    for chapter in outline.get("chapters", ()):
         chapter_id = str(chapter.get("id", ""))
         for topic in chapter.get("topics", ()):
             refs = _as_strings(topic.get("source_unit_ids"))
