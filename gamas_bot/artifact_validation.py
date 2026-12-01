@@ -159,7 +159,7 @@ def _parse_csp(csp: str) -> dict[str, list[str]]:
 
 
 def _csp_errors(csp: str, scripts: list[str], styles: list[str], skeleton_script: str) -> list[str]:
-    from .review_sheet_html import script_hash
+    from .html_security import script_hash
 
     if not csp:
         return ["missing Content-Security-Policy"]
@@ -378,7 +378,7 @@ def validate_learning_html_artifact(
     max_bytes: int = MAX_REVIEW_HTML_BYTES,
 ) -> None:
     """Raise ``ValueError`` when an interactive quiz HTML is unsafe or invalid."""
-    from .review_sheet_html import script_hash
+    from .html_security import script_hash
 
     if not content or len(content) > max_bytes:
         raise ValueError("learning HTML artifact is empty or exceeds size limit")

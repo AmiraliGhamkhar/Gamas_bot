@@ -94,6 +94,7 @@ failure. Their keys are never lent to an approved provider.
 | `NOTE_STRUCTURED_OUTPUT` / `NOTE_STRICT_GROUNDING` / `NOTE_QUALITY_GATE` | 1 / false / repair |
 | `NOTE_PDF_ENGINE` | typst |
 | `NOTE_MAX_REPAIR_ATTEMPTS` / `NOTE_ENABLE_DETERMINISTIC_FALLBACK` | -1 / true |
+| `NOTE_MAX_REPAIR_ROUNDS` | 1 (one verify/repair/verify cycle; max 8) |
 | `NOTE_COMPILE` / `NOTE_PROGRESSIVE_BOOKLET` | false / false |
 | `NOTE_LLM_PLANNER` | true |
 | `NOTE_UNKNOWN_MODEL_CONTEXT_TOKENS` / `NOTE_UNKNOWN_MODEL_MAX_OUTPUT_TOKENS` | 32768 / 4096 |
@@ -151,6 +152,40 @@ partial result. With `NOTE_ENABLE_DETERMINISTIC_FALLBACK=true`, unusable nodes c
 recover from their local source. `NOTE_PDF_ENGINE` chooses the primary graphical
 PDF renderer (`typst` by default, with automatic ReportLab fallback).
 
+`NOTE_MAX_REPAIR_ROUNDS` is the number of **verify/repair/verify cycles** the
+booklet pipeline may run. Each cycle repairs every currently actionable gap —
+it never handles only the first few. The default `1` is the historical
+single-pass behaviour (one repair pass, then a final verification), so provider
+usage is unchanged. Raise it (max `8`) when residual gaps are common; each
+extra round costs provider calls. The hard safety limit is
+`booklet_verification.MAX_REPAIR_ROUNDS`. If gaps remain after the rounds are
+exhausted, the pipeline fails explicitly instead of delivering an apparently
+complete booklet.
+
+### Limit classes
+
+Not every `*_CHARS` / `*_TOKENS` setting means the same thing. The canonical
+taxonomy is documented in [BOOKLET_PIPELINE.md](BOOKLET_PIPELINE.md#4-the-limit-taxonomy)
+and is readable at runtime:
+
+```python
+from gamas_bot.booklet.limits import classify_limit
+classify_limit("note_chunk_chars")   # "REQUEST"
+```
+
+| Class | Meaning | May it truncate the canonical source? |
+| --- | --- | --- |
+| **SOURCE LIMIT** | a limit on the canonical source itself | **never** |
+| **MODEL REQUEST LIMIT** | what one model request may carry | no — chunk instead |
+| **MODEL OUTPUT LIMIT** | what one model response may produce | no |
+| **INTERNAL PACKING LIMIT** | internal merge/split bookkeeping | no |
+| **DELIVERY LIMIT** | artifacts handed to the user or storage | no |
+| **UI LIMIT** | a presentation surface | no |
+
+The canonical source has **no** character limit. `NOTE_CHUNK_CHARS` is a
+MODEL REQUEST limit: it bounds one request, and a longer source is chunked
+deterministically so every part is still processed.
+
 
 `NOTE_LLM_PLANNER=true` (default) generates a validated global outline before
 section writing. Source ranges are sent in full, split on provider overflow and
@@ -162,6 +197,10 @@ caller-owned section checkpoint when checkpoints are used. `false` retains the
 legacy deterministic-only path for compatibility; it does not provide the
 global-outline stage. An outline is model output, not proof of semantic
 completeness. A merge that cannot fit fails explicitly rather than truncating.
+
+The Global Outline is an explicit pipeline stage with an authoritative
+artifact and an explicit Coverage Map; see
+[BOOKLET_PIPELINE.md §2.4](BOOKLET_PIPELINE.md#24-global-outline--an-explicit-authoritative-stage).
 
 ## Interactive HTML review sheet
 

@@ -27,9 +27,13 @@ Telegram ──► Telethon bot (long polling, one process)
    interface, wallet, support, referrals and admin. Every accepted source is
    registered as one `study_packs` row plus `study_assets` references, alongside
    the `library_items`/`submissions` rows the rest of the bot uses.
-2. **Document and booklet engine** (`notes*`, `docx_export`, `notes_pdf`,
-   `notes_typst`, `document/`) — one validated `StructuredNotes` model rendered to
-   Word and PDF; see [Booklet design](docs/BOOKLET_DESIGN.md).
+2. **Document and booklet engine** (`gamas_bot/booklet/`, `notes*`,
+   `docx_export`, `notes_pdf`, `notes_typst`, `document/`) — one validated
+   `StructuredNotes` model rendered to Word and PDF. The generation workflow,
+   the source-coverage invariant, the limit taxonomy and the repair loop are
+   documented in **[the booklet pipeline](docs/BOOKLET_PIPELINE.md)** (the
+   authoritative description); the visual system is in
+   [Booklet design](docs/BOOKLET_DESIGN.md).
 3. **WSGI JSON API** (`gamas_bot/webapp_api.py`) — stdlib, no framework; shares
    `Database` and `Settings` with the bot. Routes are listed in
    [API contract](API_CONTRACT.md).
@@ -48,7 +52,37 @@ Telegram ──► Telethon bot (long polling, one process)
    an independent ledger. Only a first-time **correct** answer to an **approved**
    Explore question earns points, guarded by a unique `(user_id, ref_id)`.
 
-## 2. Study Pack model
+## 2. The booklet pipeline
+
+The booklet engine is a map-reduce pipeline over the **complete** canonical
+source. The authoritative description — the workflow, the source-coverage
+invariant, the limit taxonomy, the section contract, the repair loop and the
+failure behaviour — is **[docs/BOOKLET_PIPELINE.md](docs/BOOKLET_PIPELINE.md)**.
+
+In short:
+
+```
+Input → Intake → Canonical Source → Normalization → Global Outline
+      → Coverage Map → Semantic Units → Provider-aware Chunking
+      → Section Generation → Deterministic Merge → Coverage Verification
+      → Targeted Repair → Final Verification → DOCX / PDF / HTML
+```
+
+Two rules govern it:
+
+1. **The canonical source is never truncated.** A long source that cannot fit
+   one model request is chunked deterministically, every chunk is processed and
+   all outputs are merged. The union of the processed source ranges must equal
+   `[0, N]`; a measured gap fails the delivery explicitly.
+2. **The job layer contains no booklet-generation logic.** `gamas_bot/bot_jobs.py`
+   calls `gamas_bot.booklet.pipeline.generate(...)`; the pipeline owns the
+   stages.
+
+The limit taxonomy (SOURCE / MODEL REQUEST / MODEL OUTPUT / PACKING /
+DELIVERY / UI) is catalogued in `gamas_bot/booklet/limits.py` and documented in
+the pipeline document. The canonical source itself has **no** character limit.
+
+## 3. Study Pack model
 
 Each accepted source creates one `study_packs` row identified by `pack_id`
 (integer, never a title; duplicate titles get distinct ids):
@@ -63,7 +97,7 @@ Each accepted source creates one `study_packs` row identified by `pack_id`
   pack that produced them. Sessions from before Study Packs are shown as explicit
   legacy groups.
 
-## 3. Explore ranking
+## 4. Explore ranking
 
 ```
 affinity(user, topic) = Σ signal_weight · exp(−λ · age_days)
@@ -110,7 +144,7 @@ so questions are already in memory before the last card is on screen.
 
 - The Explore UI never shows a bank count, a question index or a progress bar.
 
-## 4. Rewards and credit
+## 5. Rewards and credit
 
 - **Separate ledgers.** Processing credit (`ledger`, integer seconds,
   lot-aware) and reward points (`reward_points_ledger`) are independent; a
@@ -123,7 +157,7 @@ so questions are already in memory before the last card is on screen.
   grants the credit lot and records the redemption inside one `BEGIN IMMEDIATE`
   transaction; the response reports only what the ledger holds.
 
-## 5. Security
+## 6. Security
 
 - **Telegram authentication.** `X-Telegram-Init-Data` is validated server-side
   with HMAC-SHA256 over the sorted payload using `TELEGRAM_BOT_TOKEN`
@@ -141,7 +175,7 @@ so questions are already in memory before the last card is on screen.
 - **Untrusted input.** JSON bodies are capped at 1 MiB, every value is bound as a
   SQL parameter, and the client never computes a price, a balance or an award.
 
-## 6. Mini App tabs
+## 7. Mini App tabs
 
 1. **حساب من** — identity, credit split into hours/minutes, active plan window,
    purchase options, referral count and invite link, reward balance and catalogue,

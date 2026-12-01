@@ -1377,7 +1377,9 @@ class JobPipelineMixin:
         job_scope = enter_job_scope(job.submission_id)
         try:
             try:
-                notes = await self.deps.structure_transcript(
+                # The booklet pipeline owns generation; the job layer only
+                # coordinates input acquisition, processing and delivery.
+                notes = await self.deps.booklet_generate(
                     document_text,
                     self.settings,
                     self._http_session(),  # type: ignore[attr-defined]
@@ -1385,6 +1387,7 @@ class JobPipelineMixin:
                     on_merged=None,
                     on_stage=self._note_stage_callback(job, progress),
                     on_incomplete=self._note_incomplete_callback(job),
+                    structure_transcript_fn=self.deps.structure_transcript,
                 )
             finally:
                 exit_job_scope(job_scope)
@@ -1442,15 +1445,23 @@ class JobPipelineMixin:
         job_scope = enter_job_scope(job.submission_id)
         try:
             try:
-                notes = await structure_presentation(
-                    outline,
+                # Same boundary as the transcript path: the job layer calls the
+                # booklet pipeline and never implements generation itself.
+                # ``structure_presentation`` stays a module-level seam so
+                # existing overrides keep working.
+                notes = await self.deps.booklet_generate(
                     transcript_text,
                     self.settings,
                     self._http_session(),  # type: ignore[attr-defined]
                     mode=self.settings.note_mode,
+                    presentation=True,
+                    outline=outline,
                     document=document,
                     on_stage=self._note_stage_callback(job, progress),
                     on_incomplete=self._note_incomplete_callback(job),
+                    structure_presentation_fn=(
+                        self.deps.structure_presentation_fn or structure_presentation
+                    ),
                 )
             finally:
                 exit_job_scope(job_scope)

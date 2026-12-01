@@ -51,6 +51,8 @@ class BotDependencies:
     load_presentation_fn: Callable[..., Any] | None = None
     extract_document_fn: Callable[..., Any] | None = None
     structure_transcript_fn: Callable[..., Any] | None = None
+    structure_presentation_fn: Callable[..., Any] | None = None
+    booklet_generate_fn: Callable[..., Any] | None = None
     complete_json_fn: Callable[..., Any] | None = None
     render_pages_fn: Callable[..., Any] | None = None
     ensure_disk_headroom_fn: Callable[..., Any] | None = None
@@ -97,6 +99,20 @@ class BotDependencies:
         return self.structure_transcript_fn or _bot_attr(
             "structure_transcript", structure_transcript
         )
+
+    @property
+    def booklet_generate(self) -> Callable[..., Any]:
+        """The booklet pipeline entry point.
+
+        The job layer calls this instead of embedding booklet-generation
+        logic. It resolves lazily so importing :mod:`gamas_bot.bot_deps`
+        never forces the booklet package to import.
+        """
+        if self.booklet_generate_fn is not None:
+            return self.booklet_generate_fn
+        from .booklet.pipeline import generate
+
+        return generate
 
     @property
     def complete_json(self) -> Callable[..., Any]:
