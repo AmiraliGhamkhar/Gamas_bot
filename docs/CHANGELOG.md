@@ -4,6 +4,39 @@ Short, operator-relevant history. Detailed patches remain in Git history.
 
 ## Unreleased
 
+**Global outline.** `NOTE_LLM_PLANNER` now defaults to true: an outline is
+requested before section writing, with full source ranges and validated ordered
+unit references. Overflow splits the affected input; local outlines are merged
+hierarchically. The canonical source plan remains authoritative, and writers
+use original source plus relevant outline orientation. A caller-owned section
+checkpoint retains the structured outline for resume. Set the flag to false for
+legacy deterministic-only planning. This adds provider calls and does not prove
+semantic completeness; malformed output or an unfit merge fails explicitly.
+
+**Booklet fidelity and quality status.** Parsed booklet fields, including long
+paragraphs and table cells, are retained instead of being cut at per-field
+character limits. Provider response and artifact resource limits still apply.
+In direct grounding mode, unresolved high-severity verification findings now
+mark an otherwise verified or repaired booklet as degraded. This does not make
+coverage verification exhaustive or change the optional planner.
+
+**Source mapping and packed recovery.** Verification now reports nonempty source
+blocks with no reference from a content-bearing section and can target those
+blocks in the existing bounded repair pass. `NOTE_COMPLETENESS_FILL` now defaults
+to true, so direct-mode coverage findings may incur repair requests. The
+`NOTE_MAX_REPAIR_ATTEMPTS` default is `-1` (one attempt per identified node);
+positive values cap attempts and `0` disables them. A reference is not proof
+that all facts in the block were retained. Incomplete or recovered document
+booklets now show an explicit delivery warning rather than a complete-success
+message. Locators are retained beyond the previous 100-per-section cap. Packed requests retain distinct topics with
+identical titles, and overflow leaves are rebound to the topics intersecting
+their exact ranges, including when a checkpoint is resumed. Full packed-topic
+metadata may require provider overflow recovery for exceptionally large packs.
+`NOTE_CHUNK_CHARS=0` removes that operator ceiling while preserving provider and
+packing budgets. More than 200 fitted units are now processed in bounded batches
+instead of forcing a whole-source fallback; this can increase provider calls and
+latency. Exact input-range coverage is checked before verification.
+
 **Booklet verification no longer pays the same cost per section.** The
 deterministic evidence scan re-tokenized every sentence of a section's source
 scope for every claim and then again for the excerpt, so a long booklet spent
@@ -33,8 +66,8 @@ plan-order problem; a clean merge keeps the deterministic baseline. Semantic
 verification is additionally gated on a cheap structural pre-check, while
 coverage gaps and measurement mismatches still use targeted node repair. Source
 content, output budgets, packing, provider fallback and all quality gates are
-unchanged. The shipped defaults remain `NOTE_LLM_PLANNER=false` and
-`NOTE_COMPILE=false`.
+unchanged at that time. `NOTE_COMPILE` remains false by default; see the
+newer global-outline entry for the planner default.
 
 **Packed booklet requests keep every topic.** When consecutive short topics
 were packed into one provider request, the request ended with only the first

@@ -37,6 +37,8 @@ def _shipped_settings(tmp_path, **extra):
         "OPENROUTER_API_KEY": "openrouter-synthetic",
         "DB_PATH": str(tmp_path / "bot.sqlite"),
         "NOTE_TTFB_TIMEOUT_SECONDS": "0",
+        # These tests isolate generation packing; global outline has its own tests.
+        "NOTE_LLM_PLANNER": "false",
         **{k: str(v) for k, v in extra.items()},
     }
     with patch.dict("os.environ", env, clear=True):
@@ -137,6 +139,23 @@ def test_30_slide_pptx_packs_into_one_request_and_keeps_all_slide_locators(tmp_p
     assert any("30" in loc or "۳۰" in loc for loc in notes.sections[0].source_locators)
 
 
+def test_packed_source_preserves_more_than_100_page_locators(tmp_path):
+    document = NormalizedDocument.from_blocks([
+        SourceBlock("", "page", f"[صفحهٔ {i}]\nمتن علمی نمونه برای توضیح این صفحه.\n", 0, 0, page_number=i)
+        for i in range(1, 121)
+    ], source_type="pdf", title="درس")
+    settings = _shipped_settings(tmp_path, NOTE_COMPLETENESS_FILL="false")
+
+    async def provider(_session, _settings, **_kwargs):
+        return {"title": "درس", "sections": [{"heading": "درس", "paragraphs": ["متن علمی نمونه برای توضیح این صفحه."]}]}
+
+    with patch.object(n, "complete_json", side_effect=provider):
+        notes = asyncio.run(n.structure_document(document, settings, object()))
+    assert len(notes.input_ranges) == 1
+    assert len(notes.sections[0].source_locators) == 120
+    assert len(notes.sections[0].source_block_ids) == 120
+
+
 def test_50k_char_source_packs_into_three_requests_with_full_coverage(tmp_path):
     text = lesson(240)
     assert 48_000 <= len(text) <= 55_000
@@ -144,9 +163,10 @@ def test_50k_char_source_packs_into_three_requests_with_full_coverage(tmp_path):
     settings = _shipped_settings(tmp_path)
     calls = 0
 
-    async def provider(_session, _settings, *, user, **_kwargs):
+    async def provider(_session, _settings, *, user, task, **_kwargs):
         nonlocal calls
-        calls += 1
+        if task == "BOOKLET_GENERATION":
+            calls += 1
         return {
             "title": "چرخهٔ آب و اندازه‌گیری",
             "sections": [
@@ -342,10 +362,12 @@ def test_direct_mode_verification_preserves_persian_number_words_and_structural_
     draft = n.StructuredNotes(title="روش‌های حل معادله", sections=(section,), final_review=("جمع‌بندی",))
     writer = n.SectionWriter(make_settings(note_strict_grounding=False, note_compile=False), object())
     verified = asyncio.run(verify_and_repair(draft, document, plan, writer, allow_repair=False))
-    assert verified.quality_state == n.QUALITY_VERIFIED
     assert verified.sections[0].paragraphs == section.paragraphs
     assert verified.verification_report is not None
     issue_codes = {issue.code for issue in verified.verification_report.issues}
+    # The claim is retained, but unresolved high-severity evidence is not verified.
+    assert "semantic_unverified" in issue_codes
+    assert verified.quality_state == n.QUALITY_DEGRADED
     assert not (issue_codes & {"number_mismatch", "unit_mismatch", "removed_unverified_content", "source_node_fallback"})
 
     # Meanwhile a fabricated unit-bearing measurement must still be caught and withheld.
@@ -419,8 +441,9 @@ def test_packed_requests_name_every_topic_in_source_order(tmp_path):
     settings = _shipped_settings(tmp_path)
     calls: list[str] = []
 
-    async def provider(_session, _settings, *, user, **_kwargs):
-        calls.append(user)
+    async def provider(_session, _settings, *, user, task, **_kwargs):
+        if task == "BOOKLET_GENERATION":
+            calls.append(user)
         return {
             "title": "چرخهٔ آب و اندازه\u200cگیری",
             "sections": [{"heading": "بخش", "paragraphs": ["اندازه\u200cگیری در شرایط یکسان امکان مقایسهٔ مشاهده‌ها را فراهم می\u200cکند."]}],
@@ -443,8 +466,9 @@ def test_single_request_with_packed_topics_names_all_of_them(tmp_path):
     settings = _shipped_settings(tmp_path)
     calls: list[str] = []
 
-    async def provider(_session, _settings, *, user, **_kwargs):
-        calls.append(user)
+    async def provider(_session, _settings, *, user, task, **_kwargs):
+        if task == "BOOKLET_GENERATION":
+            calls.append(user)
         return {
             "title": "چرخهٔ آب و اندازه\u200cگیری",
             "sections": [{"heading": "بخش", "paragraphs": ["اندازه\u200cگیری در شرایط یکسان امکان مقایسهٔ مشاهده‌ها را فراهم می\u200cکند."]}],

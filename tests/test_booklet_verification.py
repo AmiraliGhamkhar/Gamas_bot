@@ -9,7 +9,9 @@ from unittest.mock import patch
 import pytest
 
 from gamas_bot import notes as n
-from gamas_bot.booklet_verification import verify_and_repair, verify_booklet
+from gamas_bot.booklet_verification import (
+    VerificationIssue, VerificationReport, verify_and_repair, verify_booklet, with_report,
+)
 from gamas_bot.document_model import NormalizedDocument, plan_from_document
 from gamas_bot.llm import LLMOutputBudgetError
 from tests.support import make_settings
@@ -33,6 +35,17 @@ def artifact(*facts: str):
     return document, plan, notes
 
 
+@pytest.mark.parametrize("code", ["missing_number", "missing_date", "missing_topic"])
+def test_high_coverage_findings_are_not_marked_verified_in_direct_mode(code):
+    _, _, notes = artifact(FIRST)
+    issue = VerificationIssue(code, "high", None, None, "missing evidence", [])
+    report = VerificationReport(False, [issue], 0.5, 1.0, 1.0)
+    for state in (n.QUALITY_VERIFIED, n.QUALITY_REPAIRED):
+        result = with_report(replace(notes, quality_state=state), report, strict=False)
+        assert result.quality_state == n.QUALITY_DEGRADED
+        assert result.verification_report is not None and not result.verification_report.passed
+
+
 def test_fully_valid_has_all_scores_and_does_not_require_a_provider():
     document, plan, notes = artifact(FIRST, SECOND)
     with patch.object(n, "complete_json", side_effect=AssertionError("no extra call for deterministic checks")):
@@ -45,6 +58,52 @@ def test_fully_valid_has_all_scores_and_does_not_require_a_provider():
     assert (report.coverage_score, report.structural_score, report.evidence_score) == (1, 1, 1)
     assert delivered.verification_report == report
     assert "verification_report" not in delivered.to_payload()
+
+
+def test_topic_presence_does_not_hide_unreferenced_source_block():
+    document = NormalizedDocument.from_source_text(
+        "# Optics\nThe lens bends light.\n\nAnother observation describes the mirror."
+    )
+    plan = plan_from_document(document)
+    assert len(plan.topics) == 1 and len(plan.topics[0].unit_ids) == 2
+    first, second = plan.topics[0].unit_ids
+    section = n.NoteSection("Optics", paragraphs=("The lens bends light.",), topic_id=plan.topics[0].id,
+                            section_id="node-1", source_block_ids=(first,))
+    notes = n.StructuredNotes(title="Optics", sections=(section,), final_review=("The lens bends light.",))
+    report = verify_booklet(notes, document, plan, strict=False)
+    missing = [issue for issue in report.issues if issue.code == "missing_source_block"]
+    assert len(missing) == 1 and missing[0].source_references == [second]
+    assert missing[0].topic_id == plan.topics[0].id
+    assert with_report(notes, report, strict=False).quality_state == n.QUALITY_DEGRADED
+
+
+def test_unreferenced_source_block_can_be_repaired_from_its_own_evidence():
+    document = NormalizedDocument.from_source_text(
+        "# Optics\nThe lens bends light.\n\nOptics describes how the mirror reflects visible light."
+    )
+    plan = plan_from_document(document)
+    first, second = plan.topics[0].unit_ids
+    section = n.NoteSection("Optics", paragraphs=("The lens bends light.",), topic_id=plan.topics[0].id,
+                            section_id="node-1", source_block_ids=(first,))
+    notes = n.StructuredNotes(title="Optics", sections=(section,), final_review=("The lens bends light.",))
+    requests = []
+
+    async def provider(_session, _settings, *, task, user, **_kwargs):
+        assert task == "BOOKLET_REPAIR"
+        request = json.loads(user)
+        requests.append(request)
+        return {"sections": [{"heading": "Optics", "paragraphs": ["Optics describes how the mirror reflects visible light."]}]}
+
+    writer = n.SectionWriter(make_settings(note_strict_grounding=False, note_completeness_fill=True,
+                                           note_max_repair_attempts=1), object())
+    with patch.object(n, "complete_json", side_effect=provider):
+        result = asyncio.run(verify_and_repair(notes, document, plan, writer))
+    assert len(requests) == 1
+    assert requests[0]["source_references"] == [second]
+    assert "Optics describes how the mirror reflects visible light." in requests[0]["source_evidence"]
+    assert any(second in section.source_block_ids for section in result.sections)
+    assert result.verification_report is not None
+    assert "missing_source_block" not in {issue.code for issue in result.verification_report.issues}
 
 
 def test_missing_topic_blank_content_duplicate_and_broken_ref_report_exact_node():
@@ -163,13 +222,33 @@ def test_cap_is_total_not_per_issue_or_per_pass_and_retains_other_nodes():
         calls.append(data["target"]["section_id"])
         return {"sections": [data["section"], data["section"]]}  # malformed two-node edit
 
-    settings = make_settings(note_compile=False, note_strict_grounding=True, note_max_repair_attempts=99)
+    settings = make_settings(note_compile=False, note_strict_grounding=True, note_max_repair_attempts=3)
     with patch.object(n, "complete_json", complete):
         retained = asyncio.run(verify_and_repair(draft, document, plan, n.SectionWriter(settings, object())))
     assert calls == ["node-1", "node-2", "node-3"]
     assert len(calls) == n.MAX_NOTE_REPAIR_ATTEMPTS
     assert not retained.verification_report.passed
     assert retained.sections == draft.sections
+
+
+def test_unlimited_setting_visits_every_defective_node_once():
+    facts = tuple(f"ارتفاع نمونهٔ آزمایشی برابر {50 + i} mm است." for i in range(6))
+    document, plan, notes = artifact(*facts)
+    draft = replace(notes, sections=tuple(replace(item, paragraphs=("ارتفاع نمونه بررسی شد.",))
+                                          for item in notes.sections))
+    calls = []
+
+    async def provider(_session, _settings, *, task, user, **_kwargs):
+        assert task == "BOOKLET_REPAIR"
+        data = json.loads(user)
+        calls.append(data["target"]["section_id"])
+        return {"sections": [data["section"], data["section"]]}  # safely rejected
+
+    writer = n.SectionWriter(make_settings(note_strict_grounding=True, note_max_repair_attempts=-1), object())
+    with patch.object(n, "complete_json", side_effect=provider):
+        retained = asyncio.run(verify_and_repair(draft, document, plan, writer))
+    assert calls == [f"node-{i}" for i in range(1, 7)]
+    assert retained.verification_report is not None and not retained.verification_report.passed
 
 
 def test_semantic_verification_checks_only_ambiguous_assertion_and_reuses_verdict():

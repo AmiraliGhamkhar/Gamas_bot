@@ -108,16 +108,14 @@ class JsonAnswerSelectionTests(unittest.TestCase):
 
 
 class BoundedTextFieldTests(unittest.TestCase):
-    """Truncation is allowed; doing it invisibly is not."""
+    """Parsed educational text is retained beyond the former field limits."""
 
-    def test_over_long_paragraph_keeps_a_visible_cut_mark_and_logs(self):
-        payload = {"heading": "h", "paragraphs": ["الف " * 12_000]}
-        with self.assertLogs("gamas_bot.notes", level="WARNING") as logs:
-            section = NoteSection.from_payload(payload, 1)
-        text = section.paragraphs[0]
-        self.assertLessEqual(len(text), MAX_TEXT_CHARS)
-        self.assertTrue(text.endswith(TRUNCATION_MARKER))
-        self.assertTrue(any("truncated" in line for line in logs.output))
+    def test_over_long_paragraph_is_retained(self):
+        text = "الف " * 12_000
+        payload = {"heading": "h", "paragraphs": [text]}
+        section = NoteSection.from_payload(payload, 1)
+        self.assertGreater(len(section.paragraphs[0]), MAX_TEXT_CHARS)
+        self.assertEqual(section.paragraphs[0], text.strip())
 
     def test_short_text_is_returned_untouched(self):
         payload = {"heading": "h", "paragraphs": ["متن کوتاه درس"]}
@@ -158,12 +156,10 @@ class WrongShapePayloadTests(unittest.TestCase):
         table = NoteTable.from_payload({"headers": ["a", "b"], "rows": [["1", "2", "3"]]})
         self.assertEqual(table.rows, [["1", "2 3"]])
 
-    def test_long_table_cell_is_bounded_visibly(self):
-        table = NoteTable.from_payload(
-            {"headers": ["a"], "rows": [["ب" * (TABLE_CELL_MAX_CHARS + 50)]]}
-        )
-        self.assertLessEqual(len(table.rows[0][0]), TABLE_CELL_MAX_CHARS)
-        self.assertTrue(table.rows[0][0].endswith(TRUNCATION_MARKER))
+    def test_long_table_cell_is_retained(self):
+        value = "ب" * (TABLE_CELL_MAX_CHARS + 50)
+        table = NoteTable.from_payload({"headers": ["a"], "rows": [[value]]})
+        self.assertEqual(table.rows[0][0], value)
 
 
 class BackendScrubFidelityTests(unittest.TestCase):

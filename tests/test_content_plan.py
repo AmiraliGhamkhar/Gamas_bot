@@ -172,11 +172,11 @@ def test_canonical_json_requires_explicit_fields_even_empty_arrays(missing):
         ContentPlan.from_payload(payload)
 
 
-def test_planner_setting_defaults_off_and_parses_opt_in(monkeypatch):
+def test_planner_setting_defaults_on_and_parses_opt_out(monkeypatch):
     monkeypatch.delenv("NOTE_LLM_PLANNER", raising=False)
-    assert from_env(env_file="/nonexistent").note_llm_planner is False
-    monkeypatch.setenv("NOTE_LLM_PLANNER", "true")
     assert from_env(env_file="/nonexistent").note_llm_planner is True
+    monkeypatch.setenv("NOTE_LLM_PLANNER", "false")
+    assert from_env(env_file="/nonexistent").note_llm_planner is False
 
 
 @pytest.mark.parametrize("scenario", ["default_off", "small", "medium", "large_usable", "oversized_block"])

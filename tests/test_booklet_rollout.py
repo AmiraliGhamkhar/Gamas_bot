@@ -53,11 +53,16 @@ def test_scripted_generation_and_synthesis_preserve_fixture_key():
     assert score["renderable"] and score["review_prompt"]
 
 
-def test_absent_env_does_not_enable_paid_booklet_stages_or_legacy_providers(tmp_path):
+def test_absent_env_enables_bounded_coverage_repair_but_not_optional_stages(tmp_path):
     with patch.dict(os.environ, {}, clear=True):
         settings = from_env(env_file=str(tmp_path / "missing.env"))
-    assert not settings.note_compile and not settings.note_llm_planner and not settings.note_completeness_fill
-    assert settings.note_enable_deterministic_fallback and settings.note_max_repair_attempts == 2
+    assert not settings.note_compile and settings.note_llm_planner
+    assert settings.note_completeness_fill
+    assert settings.note_enable_deterministic_fallback and settings.note_max_repair_attempts == -1
     assert not settings.note_configured and note_routes(settings) == ()
     diagnostics = check_diagnostics(settings)
     assert diagnostics  # missing required deployment config is diagnosed, not used
+    with patch.dict(os.environ, {"NOTE_COMPLETENESS_FILL": "false", "NOTE_CHUNK_CHARS": "0"}, clear=True):
+        configured = from_env(env_file=str(tmp_path / "missing.env"))
+        assert not configured.note_completeness_fill
+        assert configured.note_chunk_chars == 0

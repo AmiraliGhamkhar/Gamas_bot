@@ -409,10 +409,10 @@ class OfficeFlowTests(unittest.IsolatedAsyncioTestCase):
         await self.bot._handle_callback(full)
         compact = self.callback(f"doc:note:{doc_id}:compact")
         await self.bot._handle_callback(compact)
+        self.assertIn("پوشش یا راستی‌آزمایی آن کامل تأیید نشد", full.edits[-1]["text"])
+        self.assertIn("جزوه شما آماده است", compact.edits[-1]["text"])
         for callback in (full, compact):
             result = callback.edits[-1]
-            self.assertIn("جزوه شما آماده است", result["text"])
-            self.assertIn("اعتبار رایگان بیشتری", result["text"])
             self.assertIn(b"ref:result", [button.type.data for row in result["buttons"] for button in row])
 
         delivered = self.capture.file_payloads

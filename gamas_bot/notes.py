@@ -11,8 +11,8 @@ lines) with one module and a fixed call budget:
   compiled in groups of whole sections (bounded levels); if the pass fails, the
   deterministic merge is delivered instead;
 * **bounded command-driven repair**, ordered by critical faithfulness,
-  coverage, and structural cleanup (the conservative default is two calls;
-  ``NOTE_MAX_REPAIR_ATTEMPTS`` may permit the third structural pass). Oversized
+  coverage, and structural cleanup (by default at most one call per identified
+  node; ``NOTE_MAX_REPAIR_ATTEMPTS`` can impose a lower job-wide cap). Oversized
   requests carry only affected sections and source evidence; an unsupported
   span that cannot be repaired is deterministically removed and re-audited;
 * **isolated map outcomes and deterministic recovery.** A failed provider or
@@ -199,8 +199,8 @@ COMPILE_HARD_MAX_CHARS = 160000
 #: How many times one oversized request may be halved before the step gives up
 #: (1 → 2 → 4 → 8 → 16 requests, each cut at a paragraph/sentence boundary).
 MAX_CONTEXT_SPLITS = 4
-#: Bound paid map work per booklet. Above this, recover from the complete
-#: source locally (or fail explicitly if deterministic fallback is disabled).
+#: Maximum number of section tasks scheduled at once, not a source-size cap.
+#: Provider concurrency is separately bounded by the note semaphore.
 MAX_NOTE_CHUNKS = 200
 
 #: Hard ceiling on practical tips in one booklet; a long lecture may contain
@@ -211,7 +211,8 @@ MAX_PRACTICAL_TIPS = 8
 MAX_REPAIR_SIGNALS = 40
 #: Source characters of context handed to the repair pass per missing signal.
 REPAIR_WINDOW_CHARS = 160
-#: Absolute hard cap on node-repair requests, independent of provider failover.
+#: Legacy compatibility constant; actual node repair is controlled by the
+#: NOTE_MAX_REPAIR_ATTEMPTS setting and visits each selected node at most once.
 MAX_NOTE_REPAIR_ATTEMPTS = 3
 
 # Normalized, command-driven repair codes. They deliberately describe an
@@ -518,11 +519,11 @@ class NoteSection:
             tables=extra,
             source_locators=tuple(
                 dict.fromkeys(
-                    " ".join(value.split())[:120]
+                    " ".join(value.split())
                     for value in _string_list(payload.get("source_locators"), field="section.source_locators")
                     if value.strip()
                 )
-            )[:MAX_SOURCE_LOCATORS_PER_SECTION],
+            ),
         )
         return section if section.has_content else None
 
@@ -997,9 +998,8 @@ def scrub_backend_artifacts(text: str) -> str:
     return cleaned.strip()
 
 
-#: Marker appended when a single field is longer than the booklet contract has
-#: room for. The cut is a real content loss, so it is visible in the artifact
-#: and logged by :func:`_bounded_text` instead of happening silently.
+#: Legacy marker kept for compatibility with consumers of older artifacts.
+#: New parsed fields are no longer shortened to per-field character limits.
 TRUNCATION_MARKER = " …"
 
 
@@ -1048,17 +1048,19 @@ def _as_list(value: object, *, field: str = "") -> list:
 
 
 def _bounded_text(value: object, limit: int = MAX_TEXT_CHARS, *, field: str = "") -> str:
-    """Scrubbed text of at most ``limit`` characters, with a visible cut mark."""
+    """Normalize a field without discarding its educational content.
+
+    The transport already bounds provider responses. Per-field character limits
+    cannot distinguish an unusually long valid paragraph or table cell from
+    unwanted content, so they must not truncate a successfully parsed response.
+    Keep the arguments for existing callers and record unusually large fields
+    without logging their contents.
+    """
     cleaned = scrub_backend_artifacts(_as_text(value))
-    if len(cleaned) <= limit:
-        return cleaned
-    logger.warning(
-        "note field truncated field=%s original_chars=%d limit=%d",
-        field or "text",
-        len(cleaned),
-        limit,
-    )
-    return cleaned[: max(0, limit - len(TRUNCATION_MARKER))].rstrip() + TRUNCATION_MARKER
+    if limit > 0 and len(cleaned) > limit:
+        logger.info("large note field retained field=%s chars=%d former_limit=%d",
+                    field or "text", len(cleaned), limit)
+    return cleaned
 
 
 def _string_list(value: object, *, field: str = "") -> list[str]:
@@ -1211,7 +1213,7 @@ def notes_response_schema() -> dict:
         "type": "object",
         "properties": {
             "heading": {"type": "string"},
-            "source_locators": {"type": "array", "items": {"type": "string"}, "maxItems": MAX_SOURCE_LOCATORS_PER_SECTION},
+            "source_locators": {"type": "array", "items": {"type": "string"}},
             "paragraphs": text_array,
             "bullets": text_array,
             "definitions": {"type": "array", "items": definition},
@@ -3208,7 +3210,7 @@ def deterministic_fallback_notes(
                 for paragraph in pending
                 for match in _FALLBACK_LOCATOR.finditer(paragraph)
             )
-        )[:MAX_SOURCE_LOCATORS_PER_SECTION]
+        )
         sections.append(
             NoteSection(heading=heading, paragraphs=tuple(pending), source_locators=locators)
         )
@@ -3337,7 +3339,8 @@ def effective_chunk_chars(
         raise StructuringError(
             "پنجرهٔ زمینهٔ مدل پس از کسر دستور جزوه، ساختار و سقف پاسخ، فضایی برای متن ورودی ندارد."
         )
-    return max(1, min(settings.note_chunk_chars, int(tokens * settings.llm_token_estimation_chars_per_token)))
+    provider_chars = max(1, int(tokens * settings.llm_token_estimation_chars_per_token))
+    return min(settings.note_chunk_chars, provider_chars) if settings.note_chunk_chars > 0 else provider_chars
 
 
 def effective_compile_max_chars(
@@ -3471,7 +3474,7 @@ def _section_provenance(notes: StructuredNotes, source: SemanticSource, unit: Se
         for label in ((source.locators_by_id[block_id],) if block_id in source.locators_by_id else
                       _SECTION_LOCATOR_LINE.findall(source.blocks_by_id[block_id].text))
     )
-    allowed = tuple(locators)[:MAX_SOURCE_LOCATORS_PER_SECTION]
+    allowed = tuple(locators)
     return replace(notes, input_ranges=(unit.source_range,), sections=tuple(replace(
         section, source_locators=allowed, topic_id=unit.topic_id, parent_topic_id=unit.parent_id,
         section_id=f"{unit.topic_id}:{unit.source_range.start_offset}:{unit.source_range.end_offset}:{index}",
@@ -3498,19 +3501,10 @@ def _section_prompt_metadata(
         "strict_grounding": strict,
     }
     if len(packed_topics) > 1:
-        compact_packed: list[dict[str, object]] = []
-        budget_chars = 3200
-        used_chars = 0
-        for item in packed_topics:
-            entry: dict[str, object] = {"id": item.id, "title": item.title[:100]}
-            if item.parent_id:
-                entry["parent_id"] = item.parent_id
-            entry_len = len(item.id) + len(item.title[:100]) + 32
-            if used_chars + entry_len > budget_chars and compact_packed:
-                break
-            compact_packed.append(entry)
-            used_chars += entry_len
-        payload["packed_topics"] = compact_packed
+        payload["packed_topics"] = [
+            {"id": item.id, "title": item.title, **({"parent_id": item.parent_id} if item.parent_id else {})}
+            for item in packed_topics
+        ]
     return "موضوع و طرح (فقط ساختار): " + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
@@ -3530,6 +3524,7 @@ class SectionWriter:
         self.recoveries: list[SemanticRecovery] = []
         self.failures: list[FailedSection] = []
         self._binding: tuple[NormalizedDocument, ContentPlan] | None = None
+        self._outline_topics: list[tuple[tuple[tuple[int, int], ...], dict]] = []
         self._on_checkpoint = on_checkpoint
         self._checkpoint_lock = asyncio.Lock()
 
@@ -3544,6 +3539,28 @@ class SectionWriter:
     def bind(self, document: NormalizedDocument, plan: ContentPlan, units: Sequence[SemanticUnit] = ()) -> None:
         if self._binding is not None and self._binding[0] is document and self._binding[1] is plan:
             return
+        self._outline_topics = []
+        raw_outline = dict(plan.metadata).get("global_outline")
+        if raw_outline:
+            from .booklet_outline import validate_outline
+
+            artifact = json.loads(raw_outline)
+            entries = artifact["units"]
+            cursor = 0
+            ranges: dict[str, tuple[int, int]] = {}
+            for entry in entries:
+                start, end, identity = entry["start"], entry["end"], entry["id"]
+                if (type(start) is not int or type(end) is not int or start != cursor
+                        or not start < end <= len(document.text) or identity != f"u{start}-{end}"):
+                    raise ValueError("invalid outline source range")
+                ranges[identity] = (start, end)
+                cursor = end
+            if cursor != len(document.text):
+                raise ValueError("outline ranges do not cover source")
+            outline = validate_outline(artifact["outline"], tuple(ranges))
+            for chapter in outline["chapters"]:
+                for item in chapter["topics"]:
+                    self._outline_topics.append((tuple(ranges[ref] for ref in item["source_unit_ids"]), item))
         digest = hashlib.sha256(document.text.encode("utf-8", errors="surrogatepass"))
         digest.update(plan.to_json().encode("utf-8", errors="surrogatepass"))
         digest.update(section_writer_system_prompt().encode("utf-8"))
@@ -3578,20 +3595,33 @@ class SectionWriter:
             )
         return _section_provenance(recovered, source, unit)
 
+    @staticmethod
+    def topics_for_range(unit: SemanticUnit, plan: ContentPlan) -> tuple[PlannedTopic, ...]:
+        ids = set(unit.covered_topic_ids)
+        return tuple(topic for topic in plan.topics if topic.id in ids and any(
+            span.start_offset < unit.source_range.end_offset
+            and unit.source_range.start_offset < span.end_offset
+            for span in topic.source_ranges
+        ))
+
+    @classmethod
+    def rebind_split_unit(cls, unit: SemanticUnit, plan: ContentPlan) -> SemanticUnit:
+        """Bind an overflow leaf to the topics its exact source range intersects."""
+        topics = cls.topics_for_range(unit, plan)
+        if not topics:
+            return unit
+        first = topics[0]
+        return replace(unit, topic_id=first.id, title=first.title, parent_id=first.parent_id,
+                       packed_topic_ids=tuple(topic.id for topic in topics) if len(topics) > 1 else (),
+                       packed_titles=tuple(topic.title for topic in topics) if len(topics) > 1 else ())
+
     async def write_unit(
         self, topic: PlannedTopic, source: SemanticSource, unit: SemanticUnit, plan: ContentPlan,
         *, position: int, index: int, total: int, header: str = "", standalone: bool = False,
     ) -> StructuredNotes:
-        by_id = {item.id: item for item in plan.topics}
-
         def render(part: SemanticUnit) -> str:
             body = source.body(part)
-            part_blocks = set(part.source_range.block_ids)
-            packed_topics = tuple(
-                by_id[tid]
-                for tid in part.covered_topic_ids
-                if tid in by_id and (not part_blocks or (set(by_id[tid].source_block_ids) & part_blocks))
-            )
+            packed_topics = self.topics_for_range(part, plan)
             part_topic = packed_topics[0] if packed_topics else topic
             part_position = plan.topics.index(part_topic) + 1 if part_topic in plan.topics else position
             metadata = _section_prompt_metadata(
@@ -3601,11 +3631,19 @@ class SectionWriter:
                 strict=self.settings.note_strict_grounding,
                 packed_topics=packed_topics if len(packed_topics) > 1 else (),
             )
+            outline_topics = [item for spans, item in self._outline_topics if any(
+                start < part.source_range.end_offset and part.source_range.start_offset < end
+                for start, end in spans
+            )]
+            if outline_topics:
+                metadata += "\nطرح کلی مرتبط (فقط ساختار؛ منبع اصلی ملاک است): " + json.dumps(
+                    outline_topics, ensure_ascii=False, separators=(",", ":"),
+                )
             # A packed body owns several topics, not just the first one. The
             # plural topic marker makes the writer produce one section per
             # topic; otherwise the model sees one label and silently drops the
             # rest, leaving the verification pass to reconstruct them.
-            covered = part.covered_titles if len(part.covered_topic_ids) > 1 else ()
+            covered = tuple(item.title for item in packed_topics) if len(packed_topics) > 1 else ()
             if total == 1:
                 return build_chunk_message(body, index=1, total=1, topics=covered,
                                            header=(header or SINGLE_CHUNK_HEADER) + "\n" + metadata)
@@ -3648,16 +3686,18 @@ async def generate_section(
     budget = effective_chunk_chars(router.settings, system_prompt=section_writer_system_prompt(),
                                    extra_reserve_chars=len(metadata) + 200)
     units = source.fit([unit], lambda body: len(body) <= budget, max_probe_chars=budget)
-    if len(units) > MAX_NOTE_CHUNKS:
-        notes = router.failure(source, unit, StructuringError("موضوع از سقف درخواست‌های بخش بیشتر است."))
-    else:
-        results = await asyncio.gather(*(router.write_unit(topic, source, part, plan, position=position, index=index,
-                                                           total=len(units), standalone=True) for index, part in enumerate(units, 1)),
-                                       return_exceptions=True)
-        for result in results:
+    results: list[StructuredNotes] = []
+    for start in range(0, len(units), MAX_NOTE_CHUNKS):
+        batch = await asyncio.gather(*(
+            router.write_unit(topic, source, part, plan, position=position, index=index,
+                              total=len(units), standalone=True)
+            for index, part in enumerate(units[start:start + MAX_NOTE_CHUNKS], start + 1)
+        ), return_exceptions=True)
+        for result in batch:
             if isinstance(result, BaseException):
                 raise result
-        notes = merge_structured_notes([result for result in results if isinstance(result, StructuredNotes)])
+            results.append(result)
+    notes = merge_structured_notes(results)
     section = notes.sections[0]
     for following in notes.sections[1:]:
         section = _combine_sections(section, following)
@@ -3748,6 +3788,8 @@ async def _structure_piece(
                 return writer.failure(source, unit, exc)
             raise
     children = source.bisect(unit, overlap_chars=overlap_chars)
+    if writer is not None and writer._binding is not None:
+        children = tuple(writer.rebind_split_unit(child, writer._binding[1]) for child in children)
     if not children or depth >= MAX_CONTEXT_SPLITS:
         raise StructuringError("بازهٔ نامعتبر در بازیابی بخش.")
     event = SemanticRecovery(unit.topic_id, reason, unit.source_range, tuple(child.source_range for child in children))
@@ -3931,6 +3973,20 @@ async def _structure_booklet(
     plan = (section_checkpoint.plan if section_checkpoint is not None else None)
     if plan is None:
         plan = await asyncio.to_thread(plan_from_document, normalized)
+    if settings.note_llm_planner and "global_outline" not in dict(plan.metadata):
+        # The outline is generated before any section requests. A malformed or
+        # failed outline is not silently replaced with a different plan.
+        from .booklet_outline import generate_global_outline
+
+        outline = await generate_global_outline(normalized, plan, settings, session)
+        artifact = {"outline": outline.outline, "units": [
+            {"id": f"u{unit.source_range.start_offset}-{unit.source_range.end_offset}",
+             "start": unit.source_range.start_offset, "end": unit.source_range.end_offset}
+            for unit in outline.units
+        ]}
+        plan = replace(plan, planner="llm", metadata=(*plan.metadata, ("global_outline", json.dumps(
+            artifact, ensure_ascii=False, separators=(",", ":"),
+        )))).validate(normalized)
     schema = _response_schema(settings)
     ratio = settings.llm_token_estimation_chars_per_token
 
@@ -3962,7 +4018,8 @@ async def _structure_booklet(
                                            schema=schema, task="BOOKLET_GENERATION")
         if body_budget <= 0:
             raise StructuringError("پنجرهٔ زمینهٔ مدل پس از کسر بودجهٔ پاسخ، فضایی برای محتوای منبع ندارد.")
-        max_chars = max(1, min(settings.note_chunk_chars, int(body_budget * ratio)))
+        provider_chars = max(1, int(body_budget * ratio))
+        max_chars = min(settings.note_chunk_chars, provider_chars) if settings.note_chunk_chars > 0 else provider_chars
         pack_target = _effective_pack_target(max_chars)
         unit_char_limit = min(max_chars, pack_target) if pack_target > 0 else max_chars
 
@@ -3980,7 +4037,7 @@ async def _structure_booklet(
     units = await asyncio.to_thread(fit_plan, plan)
     if not units:
         raise StructuringError("متن ورودی خالی بود.")
-    if 1 < len(units) <= MAX_NOTE_CHUNKS and (section_checkpoint is None or not section_checkpoint.fingerprint):
+    if len(units) > 1 and (section_checkpoint is None or not section_checkpoint.fingerprint):
         refined = await maybe_refine_plan(plan, normalized, settings, session)
         if refined is not plan:
             plan = refined
@@ -3996,6 +4053,17 @@ async def _structure_booklet(
         return tuple(sorted(writer.failures, key=lambda failure: failure.source_range.start_offset))
 
     def with_provenance(notes: StructuredNotes) -> StructuredNotes:
+        # Input ranges are an exact partition, not merely a count of calls.
+        # Reject gaps, overlaps, reordering and forged block identities before
+        # an apparently complete artifact can reach verification or rendering.
+        cursor = 0
+        for span in input_ranges:
+            if (span.start_offset != cursor or span.end_offset <= cursor or span.end_offset > len(source.text)
+                    or source.span(span.start_offset, span.end_offset).block_ids != span.block_ids):
+                raise StructuringError("پوشش محدوده‌های متن منبع معتبر نیست؛ جزوه تحویل داده نشد.")
+            cursor = span.end_offset
+        if cursor != len(source.text):
+            raise StructuringError("همهٔ محدوده‌های متن منبع پردازش نشد؛ جزوه تحویل داده نشد.")
         return replace(notes, input_ranges=input_ranges, failed_sections=sorted_failures(), semantic_recoveries=tuple(sorted(
             writer.recoveries, key=lambda event: (event.original.start_offset, -event.original.end_offset, event.reason),
         )))
@@ -4062,20 +4130,15 @@ async def _structure_booklet(
         input_ranges = single.input_ranges
         return await finish_and_synthesize(single)
 
-    if len(units) > MAX_NOTE_CHUNKS:
-        if not settings.note_enable_deterministic_fallback:
-            raise StructuringError(
-                f"این متن به {len(units)} بخش تقسیم می‌شود که از سقف {MAX_NOTE_CHUNKS} "
-                "درخواست جزوه بیشتر است؛ متن خام دست‌نخورده می‌ماند."
-            )
-        logger.warning("note map request cap exceeded chunks=%d outcome=source_preserving_fallback", len(units))
-        # Do not ask the model to fill or compile this budget-driven recovery.
-        # Use the same deterministic structure/evidence acceptance instead.
-        return await finish_and_synthesize(deterministic_fallback_notes(document), allow_repair=False)
-    # Gather in plan/range order. The provider semaphore limits both initial
-    # requests and recursive leaves; one failure never cancels another writer.
-    outcomes = await asyncio.gather(*(write(index, unit) for index, unit in enumerate(units, 1)),
-                                   return_exceptions=True)
+    # Bound scheduled tasks without imposing a cap on the number of source
+    # units. Each batch is gathered in source order and failed units do not
+    # cancel their siblings; completed leaves remain available in the checkpoint.
+    outcomes: list[StructuredNotes | BaseException] = []
+    for start in range(0, len(units), MAX_NOTE_CHUNKS):
+        batch = await asyncio.gather(*(
+            write(index, unit) for index, unit in enumerate(units[start:start + MAX_NOTE_CHUNKS], start + 1)
+        ), return_exceptions=True)
+        outcomes.extend(batch)
     for outcome in outcomes:
         if isinstance(outcome, asyncio.CancelledError):
             raise outcome
@@ -4106,8 +4169,8 @@ async def structure_document(
     """Produce a booklet, then report whether it is complete.
 
     The retained artifact carries its verification report. A safe but
-    incomplete booklet can be delivered; strict jobs also receive a short
-    ``on_incomplete`` reason without any source text.
+    incomplete or recovered booklet can be delivered; callers receive a short
+    ``on_incomplete`` reason without any source text in either grounding mode.
     """
     normalized = document if isinstance(document, NormalizedDocument) else (
         _normalized_presentation(document) if presentation
@@ -4133,13 +4196,14 @@ async def structure_document(
         if not structurally_valid_booklet(notes):
             raise StructuringError("جزوهٔ تولیدشده ساختار لازم برای رندر نداشت.")
         report = notes.verification_report
-        if on_incomplete is None or report is None or report.passed or not settings.note_strict_grounding:
+        if on_incomplete is None:
             return notes
-        codes = {issue.code for issue in report.issues}
-        recovery_codes = {"source_only_fallback", "source_node_fallback", "removed_unverified_content"}
-        if "source_only_fallback" in codes or (notes.quality_state == QUALITY_RECOVERED and codes <= recovery_codes):
-            return notes  # recovery is already reported via quality_state
-        if codes & {"missing_number", "missing_date"}:
+        codes = {issue.code for issue in report.issues} if report is not None else set()
+        if notes.quality_state == QUALITY_RECOVERED:
+            reason = "source_recovery"
+        elif report is None or report.passed:
+            return notes
+        elif codes & {"missing_number", "missing_date"}:
             reason = "missing_numbers"
         elif "missing_term" in codes:
             reason = "missing_terms"
@@ -4148,7 +4212,8 @@ async def structure_document(
         else:
             reason = "verification_incomplete"
         telemetry.note("incomplete", reason)
-        logger.warning("note delivered incomplete reason=%s issue_count=%d", reason, len(report.issues))
+        logger.warning("note delivered incomplete reason=%s issue_count=%d", reason,
+                       len(report.issues) if report is not None else 0)
         try:
             await on_incomplete(reason)
         except Exception:  # noqa: BLE001 - reporting is never a note failure

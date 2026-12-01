@@ -349,6 +349,20 @@ class ProseClaimGateTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CompleteBookletGateTests(unittest.IsolatedAsyncioTestCase):
+    async def test_direct_mode_reports_unresolved_missing_number(self):
+        source = "مقدار نمونه ۵۰۰ میلی‌گرم است."
+        payload = {"title": "نمونه", "sections": [{"heading": "نمونه", "paragraphs": ["مقدار نمونه بررسی شد."]}]}
+        reasons: list[str] = []
+
+        async def on_incomplete(reason: str) -> None:
+            reasons.append(reason)
+
+        settings = make_settings(note_strict_grounding=False, note_completeness_fill=False, note_compile=False)
+        with mock.patch("gamas_bot.notes.complete_json", new=mock.AsyncMock(return_value=payload)):
+            notes = await structure_document(source, settings, object(), on_incomplete=on_incomplete)
+        self.assertFalse(notes.verification_report.passed)
+        self.assertEqual(reasons, ["missing_numbers"])
+
     async def test_a_lost_number_is_reported_without_replacing_a_safe_draft(self):
         source = "دوز ۵۰۰ میلی‌گرم است و نسبت ۸.۵ درصد گزارش شد."
         payload = {

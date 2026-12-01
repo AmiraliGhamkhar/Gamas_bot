@@ -744,17 +744,13 @@ class Settings:
     note_capacity_safety_tokens: int = 512
     note_compile_max_output_tokens: int = 0
     note_repair_max_output_tokens: int = 0
-    note_llm_planner: bool = False
-    #: CR-4: after the map-reduce draft, re-scan the source and fill detected
-    #: coverage gaps with bounded, strictly grounded LLM requests. Off unless an
-    #: operator opts in with ``NOTE_COMPLETENESS_FILL=true``; the shipped
-    #: default is ``False`` (``.env.example`` and ``docs/CONFIGURATION.md``
-    #: agree), so a booklet is never charged for a second coverage pass by
-    #: default. Tests keep the same dataclass default to fix the request count.
-    note_completeness_fill: bool = False
-    #: Hard call cap for command-driven booklet repair. The implementation has
-    #: three ordered passes, but stops early and never exceeds this bound.
-    note_max_repair_attempts: int = 2
+    note_llm_planner: bool = True
+    #: Allow bounded, source-grounded repairs for coverage findings in direct mode.
+    #: The quality gate and repair-attempt limit still control whether calls run.
+    note_completeness_fill: bool = True
+    #: -1 visits every identified node once; 0 disables repair; a positive
+    #: value limits the total number of node-repair requests per booklet.
+    note_max_repair_attempts: int = -1
     #: Construct a local source-preserving StructuredNotes artifact when every
     #: eligible LLM route for a chunk (or the sole chunk) has failed.
     note_enable_deterministic_fallback: bool = True
@@ -1410,7 +1406,7 @@ def from_env(env_file: str | None = None) -> Settings:
         ),
         note_json_mode=_env_bool("NOTE_JSON_MODE", False),
         note_chunk_chars=_env_int(
-            "NOTE_CHUNK_CHARS", DEFAULT_NOTE_CHUNK_CHARS, minimum=2000, maximum=200_000
+            "NOTE_CHUNK_CHARS", DEFAULT_NOTE_CHUNK_CHARS, minimum=0, maximum=200_000
         ),
         note_pack_target_chars=_env_int(
             "NOTE_PACK_TARGET_CHARS",
@@ -1427,7 +1423,7 @@ def from_env(env_file: str | None = None) -> Settings:
         note_capacity_safety_tokens=_env_int("NOTE_CAPACITY_SAFETY_TOKENS", 512, minimum=0),
         note_compile_max_output_tokens=_env_int("NOTE_COMPILE_MAX_OUTPUT_TOKENS", 0, minimum=0),
         note_repair_max_output_tokens=_env_int("NOTE_REPAIR_MAX_OUTPUT_TOKENS", 0, minimum=0),
-        note_llm_planner=_env_bool("NOTE_LLM_PLANNER", False),
+        note_llm_planner=_env_bool("NOTE_LLM_PLANNER", True),
         note_compile_max_chars=_env_int(
             "NOTE_COMPILE_MAX_CHARS", 0, minimum=0, maximum=2_000_000
         ),
@@ -1437,9 +1433,9 @@ def from_env(env_file: str | None = None) -> Settings:
         note_openrouter_throughput=_env_bool("NOTE_OPENROUTER_THROUGHPUT", True),
         note_structured_output=_env_bool("NOTE_STRUCTURED_OUTPUT", True),
         note_progressive_booklet=_env_bool("NOTE_PROGRESSIVE_BOOKLET", False),
-        note_completeness_fill=_env_bool("NOTE_COMPLETENESS_FILL", False),
+        note_completeness_fill=_env_bool("NOTE_COMPLETENESS_FILL", True),
         note_max_repair_attempts=_env_int(
-            "NOTE_MAX_REPAIR_ATTEMPTS", 2, minimum=0, maximum=3
+            "NOTE_MAX_REPAIR_ATTEMPTS", -1, minimum=-1, maximum=10000
         ),
         note_enable_deterministic_fallback=_env_bool(
             "NOTE_ENABLE_DETERMINISTIC_FALLBACK", True
