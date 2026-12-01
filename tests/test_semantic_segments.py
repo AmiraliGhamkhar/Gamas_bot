@@ -13,7 +13,7 @@ from gamas_bot.document_model import NormalizedDocument, SourceBlock, plan_from_
 from gamas_bot.llm import LLMContextOverflowError, LLMTransientError, booklet_input_budget, complete_json
 from gamas_bot.llm_profiles import ModelCapacity, model_capacity
 from gamas_bot.notes import structure_document
-from gamas_bot.semantic_segments import SemanticSource, build_semantic_topics
+from gamas_bot.semantic_segments import SemanticSource, build_semantic_topics, pack_semantic_units
 from tests.support import make_settings, sample_notes_json
 from tests.test_notes import FakeSession, _FakeResponse, context_overflow_response
 
@@ -38,6 +38,17 @@ def test_short_nested_topics_remain_separate_with_exact_ranges_even_when_all_fit
     assert [unit.parent_id for unit in units] == [None, units[0].topic_id, None]
     assert SemanticSource(document).fit(units, lambda body: len(body) < 1_000) == units
     assert _covered(document, [unit.source_range for unit in units]) == document.text
+
+
+def test_packing_retains_distinct_topics_with_the_same_title():
+    document = NormalizedDocument.from_source_text("# Repeat\nFirst.\n# Repeat\nSecond.")
+    source = SemanticSource(document)
+    units = build_semantic_topics(document, plan_from_document(document))
+    packed = pack_semantic_units(source, units, target_chars=10_000)
+    assert len(packed) == 1
+    assert packed[0].covered_topic_ids == tuple(unit.topic_id for unit in units)
+    assert packed[0].covered_titles == ("Repeat", "Repeat")
+    assert source.body(packed[0]) == document.text
 
 
 def test_only_oversized_topic_subdivides_preferring_blocks_and_excluding_overlap():

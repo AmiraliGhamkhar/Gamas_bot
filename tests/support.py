@@ -536,6 +536,9 @@ def make_settings(**overrides) -> Settings:
         note_openrouter_throughput=False,
         note_structured_output=False,
         note_progressive_booklet=False,
+        # Most isolated provider doubles model section-writing only; outline
+        # integration and production defaults have dedicated tests.
+        note_llm_planner=False,
         # CR-4: offline tests keep a fixed LLM request count; the coverage-gap
         # fill pass is exercised explicitly by tests that opt in.
         note_completeness_fill=False,

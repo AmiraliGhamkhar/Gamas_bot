@@ -87,13 +87,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("gamas_bot.bot.jobs")
 
-#: Booklet-quality notices that must not be shown to the user at delivery
-#: time.  The booklet is still delivered and the submission is still
-#: recorded as ``partial`` with the original ``error_kind`` for admin
-#: reporting — only the user-facing «نکته: جزوه ناقص است» text is hidden.
-_HIDDEN_BOOKLET_NOTICE_KINDS: frozenset[str] = frozenset(
-    {"notes_incomplete", "notes_degraded", "notes_recovered"}
-)
+#: Quality notices are user-facing: an incomplete or recovered artifact must
+#: not be presented as fully verified. Keep the split below for other internal
+#: notices if needed by future workflows.
+_HIDDEN_BOOKLET_NOTICE_KINDS: frozenset[str] = frozenset()
 
 
 class JobPipelineMixin:
@@ -1619,7 +1616,7 @@ class JobPipelineMixin:
                     "\n\nنکته: بخشی از اصطلاحات متن درس در جزوه نیامده است؛ "
                     "برای اطمینان، متن خام را هم بررسی کنید.",
                 )
-            elif incomplete_reason:
+            elif incomplete_reason and incomplete_reason != "source_recovery":
                 add_notice(
                     "notes_incomplete",
                     "\n\nنکته: پوشش جزوه نسبت به متن درس کامل نیست؛ "
@@ -1785,9 +1782,8 @@ class JobPipelineMixin:
                     "\n\nنکته: فایل‌های جزوه ذخیره نشدند؛ متن خام درس در دسترس است.",
                 )
 
-        # Booklet-quality notices (incomplete / degraded / recovered) are
-        # internal-only: the user sees a clean success message, while the
-        # submission keeps status='partial' + error_kind for admin reporting.
+        # Deliver quality notices alongside the artifacts and preserve the
+        # partial status and error_kind for operational reporting.
         user_notice_parts = [
             (kind, text)
             for kind, text in notice_parts
@@ -1979,7 +1975,10 @@ class JobPipelineMixin:
         )
         render_incomplete = bool(job.meta.get("booklet_render_incomplete"))
         if has_booklet or has_docx:
-            body = texts.BOOKLET_SUCCESS
+            if job.meta.get("note_incomplete") or job.meta.get("note_quality") in {"DEGRADED", "RECOVERED"}:
+                body = "⚠️ فایل جزوه آماده است، اما کامل بودن یا راستی‌آزمایی آن تأیید نشده است."
+            else:
+                body = texts.BOOKLET_SUCCESS
         elif render_incomplete:
             header = texts.DELIVERY_READY_HEADER.format(reference=reference)
             body = body.replace(header, f"خروجی‌های در دسترس — {reference}", 1)

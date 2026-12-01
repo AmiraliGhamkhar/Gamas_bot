@@ -93,9 +93,9 @@ failure. Their keys are never lent to an approved provider.
 | `GEMINI_RPM_LIMIT` / `GEMINI_TPM_LIMIT` / `GEMINI_RPD_LIMIT` / `GEMINI_MAX_IN_FLIGHT` | 0 / 0 / 0 / 1 |
 | `NOTE_STRUCTURED_OUTPUT` / `NOTE_STRICT_GROUNDING` / `NOTE_QUALITY_GATE` | 1 / false / repair |
 | `NOTE_PDF_ENGINE` | typst |
-| `NOTE_MAX_REPAIR_ATTEMPTS` / `NOTE_ENABLE_DETERMINISTIC_FALLBACK` | 2 / true |
+| `NOTE_MAX_REPAIR_ATTEMPTS` / `NOTE_ENABLE_DETERMINISTIC_FALLBACK` | -1 / true |
 | `NOTE_COMPILE` / `NOTE_PROGRESSIVE_BOOKLET` | false / false |
-| `NOTE_LLM_PLANNER` | false |
+| `NOTE_LLM_PLANNER` | true |
 | `NOTE_UNKNOWN_MODEL_CONTEXT_TOKENS` / `NOTE_UNKNOWN_MODEL_MAX_OUTPUT_TOKENS` | 32768 / 4096 |
 | `NOTE_CAPACITY_SAFETY_TOKENS` | 512 |
 | `NOTE_COMPILE_MAX_OUTPUT_TOKENS` / `NOTE_REPAIR_MAX_OUTPUT_TOKENS` | 0 / 0 (inherit the generation ceiling) |
@@ -110,7 +110,8 @@ as well. Do not inflate operating budgets to match reference model windows.
 The booklet map uses plan topics as its primary units. It subdivides only
 oversized units, preserving whole blocks and sentence boundaries where
 possible. `NOTE_CHUNK_CHARS` is still an operator transport ceiling, not a
-chunking target. Input allowances subtract the system prompt, request framing,
+chunking target; set it to `0` to use only the provider-derived input ceiling.
+The packing target and provider context/output budgets still apply. Input allowances subtract the system prompt, request framing,
 wire schema, model/task output reserve, and safety margin. The native Gemini
 route checks its prompt with Google's `countTokens`; private proxies and other
 routes use the conservative configurable estimate. Unknown model IDs use the
@@ -138,25 +139,29 @@ With `NOTE_QUALITY_GATE=repair`, strict mode may make at most two small
 turns off both semantic verification calls and node repairs, not deterministic
 checks. Ambiguities left unresolved remain findings, not approvals.
 
-`NOTE_MAX_REPAIR_ATTEMPTS` caps repairs across the booklet (default 2, hard
-maximum 3); a defective node gets at most one request even when it has multiple
-issues. `NOTE_COMPLETENESS_FILL=true` opts direct mode into the same capped
-coverage repairs; it is not a separate quota or full-booklet fill pass. Rejected
+`NOTE_MAX_REPAIR_ATTEMPTS` caps repairs across the booklet when positive;
+the default `-1` visits every identified node once, while `0` disables repair.
+Each node gets at most one request even when it has multiple issues, and a full
+verification follows changed output. This can increase provider usage on large
+or defective booklets. `NOTE_COMPLETENESS_FILL=true` (the default) enables the same
+coverage repairs in direct mode; set it to `false` to disable them. It is not a
+separate quota or full-booklet fill pass. Rejected
 repairs leave verified material intact, and omitted facts are reported as a safe
 partial result. With `NOTE_ENABLE_DETERMINISTIC_FALLBACK=true`, unusable nodes can
 recover from their local source. `NOTE_PDF_ENGINE` chooses the primary graphical
 PDF renderer (`typst` by default, with automatic ReportLab fallback).
 
 
-Booklet topic planning is deterministic by default. `NOTE_LLM_PLANNER=true`
-allows local outline refinement only on contextual multi-chunk booklet runs
-with at least 250,000 source characters and no more than one fifth covered by
-heading/transition-backed topics. At most three weak windows qualify for a
-request, with 2–32 whole source blocks and at most 6,000 serialized input
-characters per window. The normal booklet provider chain and quota accounting
-apply. Titles must quote their assigned blocks verbatim; incomplete or invalid
-partitions leave the deterministic window intact. This is not an input size cap
-or permission to send an entire document for planning.
+`NOTE_LLM_PLANNER=true` (default) generates a validated global outline before
+section writing. Source ranges are sent in full, split on provider overflow and
+merged hierarchically. Every outline must cover its source range IDs exactly
+once and in order; invalid output fails the stage. The canonical deterministic
+plan remains the authority for source ranges, and writers receive original
+source text plus relevant outline orientation. The outline is kept in the
+caller-owned section checkpoint when checkpoints are used. `false` retains the
+legacy deterministic-only path for compatibility; it does not provide the
+global-outline stage. An outline is model output, not proof of semantic
+completeness. A merge that cannot fit fails explicitly rather than truncating.
 
 ## Interactive HTML review sheet
 

@@ -885,17 +885,9 @@ class RejectedBookletTests(BotPipelineTestCase):
         self.assertIsNotNone(await self.db.binary_artifact(submission, USER_ID, "booklet"))
         self.assertIsNotNone(await self.db.binary_artifact(submission, USER_ID, "docx"))
         self.assertIn("سلام دوستان", await self.fetch_transcript(submission))
-        # The recovered-quality notice is internal-only: the user sees a
-        # clean success message, while status/error_kind stay partial for
-        # admin reporting.
-        self.assertFalse(
-            any("بازیابی" in text for text in event.edits + event.replies),
-            f"the recovered notice must not be shown to the user: {event.edits + event.replies!r}",
-        )
-        self.assertFalse(
-            any("نکته:" in text for text in event.edits + event.replies),
-            f"no quality note must be shown to the user: {event.edits + event.replies!r}",
-        )
+        # A recovered booklet is useful, but users must not mistake it for a
+        # fully verified artifact.
+        self.assertTrue(any("بازیابی" in text for text in event.edits + event.replies))
         # One charge for the work that was actually done, never a duplicate.
         debits = await self.db.db.execute_fetchall(
             "SELECT COALESCE(SUM(seconds), 0), COUNT(*) FROM ledger "
@@ -956,17 +948,11 @@ class IncompleteBookletDeliveryTests(BotPipelineTestCase):
             "SELECT error_kind FROM submissions WHERE submission_id=?", (submission,)
         )
         self.assertEqual(kinds[0][0], "notes_incomplete")
-        # The safe partial draft remains renderable; the incomplete note is
-        # internal-only and must not be shown to the user at delivery.
+        # The safe partial draft remains renderable, but its missing data must
+        # be visible to the user rather than being reported as complete.
         self.assertIsNotNone(await self.db.binary_artifact(submission, USER_ID, "booklet"))
-        self.assertFalse(
-            any("متن خام" in text for text in event.edits + event.replies),
-            f"the incomplete note must not be shown to the user: {event.edits + event.replies!r}",
-        )
-        self.assertFalse(
-            any("نکته:" in text for text in event.edits + event.replies),
-            f"no quality note must be shown to the user: {event.edits + event.replies!r}",
-        )
+        self.assertTrue(any("متن خام" in text for text in event.edits + event.replies))
+        self.assertTrue(any("کامل بودن یا راستی‌آزمایی" in text for text in event.replies))
 
 
 class PresentationFailureMessageTests(BotPipelineTestCase):

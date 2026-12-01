@@ -55,12 +55,14 @@ def pack_semantic_units(
         block_ids = tuple(
             dict.fromkeys(bid for unit in group for bid in unit.source_range.block_ids)
         )
-        topic_ids = tuple(
-            dict.fromkeys(tid for unit in group for tid in unit.covered_topic_ids)
-        )
-        titles = tuple(
-            dict.fromkeys(title for unit in group for title in unit.covered_titles)
-        )
+        # Deduplicate by identity, not by title: distinct source topics can
+        # legitimately have the same heading. Keep titles aligned with IDs.
+        topics: dict[str, str] = {}
+        for unit in group:
+            for topic_id, title in zip(unit.covered_topic_ids, unit.covered_titles, strict=True):
+                topics.setdefault(topic_id, title)
+        topic_ids = tuple(topics)
+        titles = tuple(topics.values())
         return SemanticUnit(
             topic_id=first.topic_id,
             title=first.title,

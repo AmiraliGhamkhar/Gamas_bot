@@ -128,14 +128,14 @@ class NormalizedBookletTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(notes.input_ranges[-1].end_offset, len(text))
         self.assertNotIn("input_ranges", notes.to_payload())
 
-    async def test_pathological_chunk_count_recovers_all_ranges_without_provider_calls(self):
+    async def test_large_chunk_count_attempts_each_range_and_recovers_failed_units(self):
         source = "\n\n".join(f"UNIT-{index:04d}: " + "x" * 70 for index in range(215))
         doc = NormalizedDocument.from_source_text(source, source_type="txt")
         settings = make_settings(note_chunk_chars=96, note_compile=True, note_completeness_fill=True)
         provider = mock.AsyncMock()
         with mock.patch("gamas_bot.notes.complete_json", new=provider):
             notes = await structure_document(doc, settings, object())
-        provider.assert_not_awaited()
+        self.assertEqual(provider.await_count, 215)
         self.assertEqual(notes.quality_state, "RECOVERED")
         self.assertEqual(len(notes.input_ranges), 215)
         self.assertEqual("".join(doc.text[span.start_offset:span.end_offset] for span in notes.input_ranges), doc.text)

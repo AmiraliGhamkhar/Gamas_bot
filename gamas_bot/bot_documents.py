@@ -1460,7 +1460,7 @@ class DocumentOfficeWorkflowMixin:
                         f"🌐 مرور تعاملی — HTML | {title}",
                         f"{short_title(title, fallback=FALLBACK_OFFICE, max_words=2)} — مرور تعاملی HTML",
                     )
-            variant = "کامل" if mode == "full" else "مرور"
+            variant = ("ناقص" if note_incomplete else "کامل") if mode == "full" else "مرور"
             logger.info(
                 "office document notes final mode=%s quality=%s fallback=%s",
                 mode,
@@ -1492,14 +1492,10 @@ class DocumentOfficeWorkflowMixin:
             return outputs
 
         def _success_text(_outputs: list[Any]) -> str:
-            # Incomplete-coverage warnings are internal-only (logged for
-            # admin/ops) and must not be shown to the user at delivery.
             if note_incomplete.get("reason"):
-                logger.info(
-                    "office booklet delivered with hidden incomplete coverage "
-                    "reason=%s",
-                    note_incomplete.get("reason"),
-                )
+                logger.info("office booklet delivered incomplete reason=%s", note_incomplete["reason"])
+                return ("⚠️ فایل جزوه آماده است، اما پوشش یا راستی‌آزمایی آن کامل تأیید نشد. "
+                        "برای جزئیات و اطمینان، متن اصلی را بررسی کنید.")
             return texts.BOOKLET_SUCCESS
 
         await self._office_run_operation(
@@ -2046,17 +2042,18 @@ class DocumentOfficeWorkflowMixin:
                         f"{short_title(resolved_title, fallback=FALLBACK_BOOKLET, max_words=2)} — مرور HTML",
                     )
             base_title = short_title(resolved_title, fallback=FALLBACK_BOOKLET, max_words=2)
+            label = "جزوه با پوشش تأییدنشده" if verification_incomplete else "جزوهٔ علمی کامل"
             outputs: list[Any] = [
                 (
                     notes_pdf_filename(notes, reference),
                     pdf_payload,
-                    f"📕 جزوهٔ علمی کامل — PDF | {resolved_title}",
+                    f"📕 {label} — PDF | {resolved_title}",
                     f"{base_title} — جزوه PDF",
                 ),
                 (
                     notes_docx_filename(notes, reference),
                     word_payload,
-                    f"📘 جزوهٔ علمی کامل — Word | {resolved_title}",
+                    f"📘 {label} — Word | {resolved_title}",
                     f"{base_title} — جزوه Word",
                 ),
             ]
@@ -2065,13 +2062,10 @@ class DocumentOfficeWorkflowMixin:
             return outputs
 
         def success_text(_outputs: list[Any]) -> str:
-            # Incomplete-coverage warnings are internal-only (logged for
-            # admin/ops) and must not be shown to the user at delivery.
             if verification_incomplete:
-                logger.info(
-                    "office booklet delivered with hidden incomplete coverage "
-                    "verification_incomplete=True",
-                )
+                logger.info("office booklet delivered incomplete verification_incomplete=True")
+                return ("⚠️ فایل جزوه آماده است، اما پوشش یا راستی‌آزمایی آن کامل تأیید نشد. "
+                        "برای جزئیات و اطمینان، متن اصلی را بررسی کنید.")
             return texts.BOOKLET_SUCCESS
 
         await self._office_run_operation(

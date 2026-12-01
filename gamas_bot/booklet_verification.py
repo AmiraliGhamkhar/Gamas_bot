@@ -601,6 +601,23 @@ def _inspect(notes: n.StructuredNotes, source: _Source, *, strict: bool = True,
                 index, section = present[0]
                 findings.append(_issue("missing_term", "medium", "A planned term is not present by its source spelling.",
                                        topic=topic, section=section, index=index, evidence=scope, excerpt=term))
+    # A topic can span several source blocks. Merely finding a section with
+    # its topic ID does not establish that every block is even referenced.
+    # This is a provenance check, not proof that every fact was retained.
+    referenced = {ref for section in notes.sections
+                  if n.section_plain_text(replace(section, heading="")).strip()
+                  for ref in section.source_block_ids if ref in source.blocks}
+    owners = {ref: topic for topic in reversed(tuple(source.topics.values())) for ref in topic.unit_ids}
+    for ref, block in source.blocks.items():
+        if not block.text.strip():
+            continue
+        coverage_total += 1
+        if ref in referenced:
+            coverage_good += 1
+            continue
+        findings.append(_issue("missing_source_block", "high", "A source block has no educational section reference.",
+                               topic=owners.get(ref), evidence=source.evidence((ref,))))
+
     # Keep global non-lexical facts outside sections visible too; do not use
     # lexical-recall percentages as pass/fail cutoffs.
     for signal in audit.audit.fabricated:
@@ -662,7 +679,7 @@ _SEMANTIC_PROMPT = """بررسی کنید آیا شاهد دقیقاً ادعا 
 
 _REPAIRABLE = frozenset({"number_mismatch", "unit_mismatch", "date_mismatch", "unsupported_term", "unsupported_claim",
                          "unsupported_table", "semantic_contradiction", "missing_number", "missing_date", "missing_term",
-                         "missing_topic", "missing_dimension"})
+                         "missing_topic", "missing_source_block", "missing_dimension"})
 _ROOT_FIELD = re.compile(r"^(\w+)\[(\d+)\]")
 _TABLE_ROW = re.compile(r"^tables\[(\d+)\]\.rows\[(\d+)\]")
 
@@ -766,19 +783,24 @@ class _VerificationRun:
                 continue
             if finding.index is not None:
                 nodes[("section", finding.index)].append(finding)
-            elif issue.code == "missing_topic" and issue.topic_id:
+            elif issue.code in ("missing_topic", "missing_source_block") and issue.topic_id:
                 nodes[("topic", issue.topic_id)].append(finding)
         return sorted(nodes.values(), key=lambda node: min(_SEVERITY[f.issue.severity] for f in node))
 
     async def repair(self, draft: n.StructuredNotes, check: _Check) -> tuple[n.StructuredNotes, bool]:
         if self.settings.note_quality_gate != "repair" or not (self.strict or self.settings.note_completeness_fill):
             return draft, False
-        max_attempts = min(n.MAX_NOTE_REPAIR_ATTEMPTS, max(0, self.settings.note_max_repair_attempts))
+        targets = self.repair_targets(check)
+        configured = self.settings.note_max_repair_attempts
+        # -1 visits every identified node once; it is bounded by the actual
+        # findings, never by an unbounded re-verification loop. Zero disables
+        # repair, preserving the existing operator control.
+        max_attempts = len(targets) if configured < 0 else min(configured, len(targets))
         attempts = 0
         initial_sections = list(draft.sections)
         result = list(draft.sections)
         changed = False
-        for findings in self.repair_targets(check):
+        for findings in targets:
             if attempts >= max_attempts:
                 break
             anchor = findings[0]
@@ -788,6 +810,8 @@ class _VerificationRun:
             original = initial_sections[index] if index is not None else None
             topic = self.source.topics.get(anchor.issue.topic_id or "")
             scope = self.source.scope(original) if original is not None else self.source.by_topic.get(anchor.issue.topic_id or "", _Evidence((), ""))
+            if original is None and all(f.issue.code == "missing_source_block" for f in findings):
+                scope = self.source.evidence([ref for finding in findings for ref in finding.issue.source_references])
             if not scope.text.strip():
                 continue
             sentences = tuple(_sentences(scope.text))
@@ -827,7 +851,8 @@ class _VerificationRun:
             elif topic is not None:
                 candidate = replace(candidate, heading=topic.title, section_id=f"repair:{topic.id}",
                                     topic_id=topic.id, parent_topic_id=topic.parent_id, source_block_ids=scope.refs,
-                                    source_locators=topic.locators[:n.MAX_SOURCE_LOCATORS_PER_SECTION])
+                                    source_locators=tuple(locator for locator in topic.locators
+                                                          if self.source.valid_locator(locator, scope)))
             else:
                 continue
             local = _local_check(candidate, scope, strict=True)
@@ -1076,7 +1101,7 @@ def with_report(notes: n.StructuredNotes, report: VerificationReport, *, strict:
     if extra:
         report = replace(report, passed=False, issues=[*report.issues, *extra])
     state = notes.quality_state
-    if not report.passed and (strict or any(issue.severity == "critical" or issue.code in (
+    if not report.passed and (strict or any(issue.severity in ("critical", "high") or issue.code in (
         "missing_topic", "broken_reference", "removed_broken_reference", "removed_unverified_content",
     ) for issue in report.issues)) and state in (n.QUALITY_VERIFIED, n.QUALITY_REPAIRED):
         state = n.QUALITY_DEGRADED
