@@ -450,6 +450,9 @@ gamas_bot/booklet/
   coverage.py          the source-coverage invariant (pure)
   limits.py            the limit taxonomy
   models.py            the booklet data model (canonical; notes.py re-exports)
+  merge.py             the deterministic merge (canonical; notes.py re-exports)
+  gate.py              the evidence gate and final acceptance (canonical)
+  fallback.py          the deterministic fallback (canonical)
   outline.py           Global Outline -> OutlinePlan + CoverageMap
   pipeline.py          generate() -- the single orchestration entry point
   planning.py          compatibility re-exports of the planning surface
@@ -468,15 +471,22 @@ gamas_bot/booklet/
 ```
 
 The canonical implementations stay where they were (`gamas_bot/notes.py` for
-the prompts, the merge, the repair document and the fallback,
-`document_model.py`, `semantic_segments.py`, `note_planning.py`,
+the prompts, the section writer, the repair document and the pipeline
+orchestration, `document_model.py`, `semantic_segments.py`, `note_planning.py`,
 `booklet_outline.py`, `booklet_synthesis.py`, `booklet_verification.py`). The
 modules above either implement new behaviour (coverage, limits, outline,
-pipeline, repair, verification, the data model) or re-export the canonical
-ones so the pipeline has one import surface.
+pipeline, repair, verification) or hold code that was moved out of a module
+that had grown past one responsibility (the data model, the merge, the gate,
+the fallback).
 
-`gamas_bot/notes_evidence.py` likewise stays as a compatibility facade over
-`gamas_bot/booklet/evidence/`.
+Two compatibility facades keep every historical import working:
+
+* `gamas_bot/notes.py` re-exports the model, the merge, the gate and the
+  fallback (`from gamas_bot.notes import StructuredNotes` still works);
+* `gamas_bot/notes_evidence.py` re-exports the evidence stack.
+
+Both are locked by `tests/test_booklet_compat_api.py`, which also asserts that
+the re-exported names are the *same objects*, not copies.
 
 ---
 
@@ -484,7 +494,8 @@ ones so the pipeline has one import surface.
 
 ```bash
 python -m pytest tests/test_booklet_coverage_invariant.py \
-                tests/test_booklet_pipeline_rendering.py -q
+                tests/test_booklet_pipeline_rendering.py \
+                tests/test_booklet_compat_api.py -q
 ```
 
 | Area | Test |
@@ -498,6 +509,7 @@ python -m pytest tests/test_booklet_coverage_invariant.py \
 | Final verification fails explicitly | `TestFinalVerification` |
 | The limit taxonomy | `TestLimitTaxonomy` |
 | DOCX / PDF / HTML rendering | `tests/test_booklet_pipeline_rendering.py` |
+| The compatibility contract | `tests/test_booklet_compat_api.py` |
 
 ---
 

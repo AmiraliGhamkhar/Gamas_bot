@@ -303,6 +303,97 @@ def _contains_forbidden_booklet_metadata(value: object) -> bool:
 
 
 
+_SOURCE_METADATA_LINE = re.compile(
+    r"^\s*(?:[-*•]\s*)?(?:گوینده|speaker|نیم[\s‌-]*سال)\s*[:：]",
+    re.IGNORECASE,
+)
+
+_SPEAKER_NOTE_PREFIX = re.compile(r"^(\s*)یادداشت\s+گوینده\s*[:：]\s*", re.IGNORECASE)
+
+_SLIDE_PREFIX = re.compile(
+    r"^(\s*)#{1,6}\s*اسلاید\s*[0-9۰-۹٠-٩]+\s*[—–-]?\s*", re.IGNORECASE
+)
+
+_LESSON_LABEL_PREFIX = re.compile(r"^(\s*)[-*•]\s*درس\s*[:：]\s*", re.IGNORECASE)
+
+def instructional_source_text(source: str) -> str:
+    """Return source prose eligible for booklet grounding and fallback output.
+
+    Operational presentation labels remain in the archived source/transcript;
+    this projection only prevents them from becoming educational requirements or
+    visible booklet text. It intentionally does not remove ordinary dates,
+    numbers or speaker *content* embedded in lesson prose.
+    """
+    lines: list[str] = []
+    for line in str(source or "").splitlines():
+        if _SOURCE_METADATA_LINE.match(line):
+            continue
+        line = _SPEAKER_NOTE_PREFIX.sub(r"\1", line)
+        line = _SLIDE_PREFIX.sub(r"\1", line)
+        line = _LESSON_LABEL_PREFIX.sub(r"\1", line)
+        lines.append(line)
+    return "\n".join(lines).strip()
+
+def section_payload(section: NoteSection) -> dict:
+    """One section as the compact payload: empty fields are omitted."""
+    item: dict = {"heading": section.heading}
+    if section.source_locators:
+        item["source_locators"] = list(section.source_locators)
+    if section.paragraphs:
+        item["paragraphs"] = list(section.paragraphs)
+    if section.bullets:
+        item["bullets"] = list(section.bullets)
+    if section.definitions:
+        item["definitions"] = [
+            {"term": d.term, "term_en": d.term_en, "definition": d.definition}
+            for d in section.definitions
+        ]
+    if section.examples:
+        item["examples"] = list(section.examples)
+    if section.steps:
+        item["steps"] = list(section.steps)
+    if section.formulas:
+        item["formulas"] = list(section.formulas)
+    if section.key_points:
+        item["key_points"] = list(section.key_points)
+    if section.all_tables:
+        item["tables"] = [
+            {
+                "caption": table.caption,
+                "headers": list(table.headers),
+                "rows": [list(row) for row in table.rows],
+            }
+            for table in section.all_tables
+        ]
+    if section.callouts:
+        item["callouts"] = [{"kind": c.kind, "text": c.text} for c in section.callouts]
+    return item
+
+def section_plain_text(section: NoteSection) -> str:
+    """All searchable text of a section, for deterministic relevance tests."""
+    parts: list[str] = [section.heading]
+    parts.extend(section.paragraphs)
+    parts.extend(section.bullets)
+    parts.extend(f"{d.term} {d.term_en} {d.definition}" for d in section.definitions)
+    parts.extend(section.examples)
+    parts.extend(section.steps)
+    parts.extend(section.formulas)
+    parts.extend(section.key_points)
+    for table in section.all_tables:
+        if table.caption:
+            parts.append(table.caption)
+        parts.append(" ".join(table.headers))
+        parts.extend(" ".join(row) for row in table.rows)
+    parts.extend(callout.text for callout in section.callouts)
+    return "\n".join(part for part in parts if part)
+
+
+_GENERIC_BOOKLET_TITLES = frozenset(
+    normalize_for_compare(value)
+    for value in ("جزوه", "جزوهٔ منبع", "جزوهٔ کلاس", "درس", "عنوان", "عنوان جزوه", "untitled")
+)
+
+
 @dataclass(frozen=True, slots=True)
 class RepairIssue:
     """One source-grounded, minimal edit command for a booklet artifact.

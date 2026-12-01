@@ -32,7 +32,6 @@ import hashlib
 import json
 import logging
 import re
-import unicodedata
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field as dataclass_field, replace
 from typing import TYPE_CHECKING
@@ -101,19 +100,15 @@ from .notes_evidence import (
     SignalAudit,
     audit_notes,
     classify_claim_risk,
-    build_source_index,
     content_words,
     coverage_thresholds,
     evidence_windows,
     extract_number_occurrences,
     extract_signals,
     extract_term_occurrences,
-    mask_structural,
     prose_claim_evidence,
     sentence_coverage,
     split_sentences,
-    validate_table,
-    validate_tip,
 )
 from .progress import to_persian_digits
 from .semantic_segments import (
@@ -127,6 +122,37 @@ from .textnorm import normalize_for_compare
 from .transcript import split_transcript
 
 # ===========================================================================
+# Booklet pipeline stages that live in the booklet package
+#
+# The merge, the quality gate and the deterministic fallback have their own
+# modules under :mod:`gamas_bot.booklet`. They are re-exported here so every
+# historical import keeps working.
+# ===========================================================================
+
+from .booklet.fallback import (  # noqa: F401  (compatibility re-export)
+    _fallback_title,
+    deterministic_fallback_notes,
+    is_usable_transcript,
+)
+from .booklet.gate import (  # noqa: F401  (compatibility re-export)
+    FINAL_SENTENCE_COVERAGE_FLOOR,
+    MAX_PRACTICAL_TIPS,
+    acceptance_failure,
+    booklet_output_violations,
+    enforce_final_acceptance,
+    gate_notes,
+    notes_need_repair,
+    safety_failure,
+    structurally_valid_booklet,
+)
+from .booklet.merge import (  # noqa: F401  (compatibility re-export)
+    _combine_sections,
+    _literal_continuation_title,
+    _section_reference,
+    merge_structured_notes,
+)
+
+# ===========================================================================
 # Booklet data model
 #
 # The canonical definitions live in :mod:`gamas_bot.booklet.models`. They are
@@ -135,6 +161,10 @@ from .transcript import split_transcript
 # ===========================================================================
 
 from .booklet.models import (  # noqa: F401  (compatibility re-export)
+    _GENERIC_BOOKLET_TITLES,
+    instructional_source_text,
+    section_payload,
+    section_plain_text,
     FORBIDDEN_BOOKLET_METADATA_FIELDS,
     MAX_SOURCE_LOCATORS_PER_SECTION,
     MAX_TEXT_CHARS,
@@ -210,7 +240,6 @@ MAX_NOTE_CHUNKS = 200
 
 #: Hard ceiling on practical tips in one booklet; a long lecture may contain
 #: more advice than a study document should surface at once.
-MAX_PRACTICAL_TIPS = 8
 #: How many missing signals one repair request may carry. The windows are
 #: bounded, so the repair request stays far below the compile budget.
 MAX_REPAIR_SIGNALS = 40
@@ -531,331 +560,44 @@ def _response_schema(settings: Settings) -> dict | None:
 # ===========================================================================
 
 
-def _dedupe_by_key(values, key) -> tuple[str, ...]:
-    seen: set[str] = set()
-    result: list[str] = []
-    for value in values:
-        if not value:
-            continue
-        identity = key(value)
-        if identity in seen:
-            continue
-        seen.add(identity)
-        result.append(value)
-    return tuple(result)
 
 
-def _literal_key(value: str) -> str:
-    # Case, superscripts, punctuation and units are semantically significant.
-    return unicodedata.normalize("NFC", value).strip()
 
 
-def _dedupe_definitions(definitions: tuple[NoteDefinition, ...]) -> tuple[NoteDefinition, ...]:
-    seen: set[tuple[str, str, str]] = set()
-    result: list[NoteDefinition] = []
-    for entry in definitions:
-        key = (_literal_key(entry.term), _literal_key(entry.definition), _literal_key(entry.term_en))
-        if key not in seen:
-            seen.add(key)
-            result.append(entry)
-    return tuple(result)
 
 
-def _dedupe_callouts(callouts: tuple[NoteCallout, ...]) -> tuple[NoteCallout, ...]:
-    seen: set[tuple[str, str]] = set()
-    result: list[NoteCallout] = []
-    for callout in callouts:
-        identity = (callout.kind, _literal_key(callout.text))
-        if identity not in seen:
-            seen.add(identity)
-            result.append(callout)
-    return tuple(result)
 
 
-def _dedupe_table_rows(rows: list[list[str]]) -> list[list[str]]:
-    seen: set[tuple[str, ...]] = set()
-    result: list[list[str]] = []
-    for row in rows:
-        identity = tuple(_literal_key(cell) for cell in row)
-        if identity not in seen:
-            seen.add(identity)
-            result.append(row)
-    return result
 
 
-def _merge_table_group(
-    tables: Sequence[NoteTable],
-) -> tuple[NoteTable | None, tuple[NoteTable, ...]]:
-    """Merge tables that share a column signature, keep distinct ones apart.
-
-    Two chunks that describe the same comparison produce two tables with the
-    same headers; their rows belong together. Two genuinely different tables
-    in one section are kept as separate tables instead of being flattened into
-    bullets — a table is the shape the lecturer's comparison actually has.
-    """
-    combined: list[NoteTable] = []
-    for table in tables:
-        headers = tuple(map(_literal_key, table.headers))
-        caption = _literal_key(table.caption)
-        for index, current in enumerate(combined):
-            if (headers == tuple(map(_literal_key, current.headers))
-                    and caption == _literal_key(current.caption)):
-                combined[index] = NoteTable(
-                    list(current.headers),
-                    _dedupe_table_rows([list(row) for row in (*current.rows, *table.rows)]),
-                    current.caption,
-                )
-                break
-        else:
-            combined.append(table)
-    return (combined[0], tuple(combined[1:])) if combined else (None, ())
 
 
-_SPLIT_SECTION_ID = re.compile(r"^([^:]+):(\d{1,12}):(\d{1,12}):(\d+)$")
 
 
-def _combine_sections(first: NoteSection, second: NoteSection) -> NoteSection:
-    table, tables = _merge_table_group(first.all_tables + second.all_tables)
-    section_id = first.section_id
-    m1 = _SPLIT_SECTION_ID.fullmatch(first.section_id)
-    m2 = _SPLIT_SECTION_ID.fullmatch(second.section_id)
-    if (
-        m1 is not None
-        and m2 is not None
-        and m1[1] == m2[1]
-        and m1[1] == first.topic_id
-        and int(m1[3]) == int(m2[2])
-    ):
-        section_id = f"{first.topic_id}:{m1[2]}:{m2[3]}:{m1[4]}"
-    return replace(
-        first,
-        section_id=section_id,
-        paragraphs=_dedupe_by_key(first.paragraphs + second.paragraphs, _literal_key),
-        bullets=_dedupe_by_key(first.bullets + second.bullets, _literal_key),
-        definitions=_dedupe_definitions(first.definitions + second.definitions),
-        examples=_dedupe_by_key(first.examples + second.examples, _literal_key),
-        steps=first.steps if first.steps == second.steps else first.steps + second.steps,
-        formulas=_dedupe_by_key(first.formulas + second.formulas, _literal_key),
-        key_points=_dedupe_by_key(first.key_points + second.key_points, _literal_key),
-        callouts=_dedupe_callouts(first.callouts + second.callouts),
-        table=table,
-        tables=tables,
-        source_block_ids=tuple(dict.fromkeys(first.source_block_ids + second.source_block_ids)),
-        source_locators=tuple(
-            dict.fromkeys(first.source_locators + second.source_locators)
-        ),
-    )
 
 
-_LITERAL_CONT_PREFIX = re.compile(r"^(?:ادامه[ٔ‌ی]*|دنباله[ٔ‌ی]*|continued|cont\.)(?=[\s:：،—-]|$)[\s:：،—-]*", re.I)
-_LITERAL_CONT_SUFFIX = re.compile(r"\s*[(«](?:ادامه|دنباله|continued|cont\.)[)»]$", re.I)
 
 
-def _literal_continuation_title(text: str) -> str:
-    return _LITERAL_CONT_SUFFIX.sub("", _LITERAL_CONT_PREFIX.sub("", _literal_key(text)))
 
 
-def _same_logical_section(first: NoteSection, second: NoteSection) -> bool:
-    if first.topic_id != second.topic_id or first.parent_topic_id != second.parent_topic_id:
-        return False
-    if first.section_id != second.section_id:
-        m1 = _SPLIT_SECTION_ID.fullmatch(first.section_id)
-        m2 = _SPLIT_SECTION_ID.fullmatch(second.section_id)
-        if not (
-            first.topic_id
-            and m1 is not None
-            and m2 is not None
-            and m1[1] == m2[1] == first.topic_id
-            and int(m1[3]) <= int(m2[2])
-        ):
-            return False
-    if first.steps and second.steps and first.steps != second.steps:
-        return False  # do not turn separate procedures into one sequence
-    if len(set(first.source_locators + second.source_locators)) > MAX_SOURCE_LOCATORS_PER_SECTION:
-        return False  # keep distinct structures rather than clipping references
-    if _literal_key(first.heading) == _literal_key(second.heading):
-        return True
-    # Only a literal continuation marker is structural. Similar headings do
-    # not establish that two sections or subjects are interchangeable.
-    a, b = map(_literal_continuation_title, (first.heading, second.heading))
-    return bool(a and a == b) or (not second.topic_id and not b and bool(a))
 
 
-def _merge_sections(sections: list[NoteSection], conflicts: list[MergeConflict]) -> tuple[NoteSection, ...]:
-    """Combine adjacent equivalent sections, keeping source order and references."""
-    merged: list[NoteSection] = []
-    explicit = {section.section_id for section in sections if section.section_id}
-    seen_ids: dict[str, NoteSection] = {}
-    conflicting_ids: set[str] = set()
-    parent_by_topic: dict[str, str | None] = {}
-    for section in sections:
-        if not section.has_content:
-            continue
-        topic = section.topic_id
-        if topic and topic in parent_by_topic and parent_by_topic[topic] != section.parent_topic_id:
-            conflicts.append(MergeConflict("topic_parent", (topic,)))
-        elif topic:
-            parent_by_topic[topic] = section.parent_topic_id
-        identity = section.section_id
-        if identity and identity in seen_ids:
-            original = seen_ids[identity]
-            same = (original == replace(section, source_locators=original.source_locators) and original.topic_id == topic
-                    and original.parent_topic_id == section.parent_topic_id)
-            if not same:
-                # Do not let aliases obscure two different sections. Preserve
-                # both, allocate a deterministic ID, report the collision.
-                counter = 2
-                while f"{identity}~{counter}" in explicit:
-                    counter += 1
-                alias = f"{identity}~{counter}"
-                explicit.add(alias)
-                conflicting_ids.update((identity, alias))
-                conflicts.append(MergeConflict("section_id", (identity, alias)))
-                section = replace(section, section_id=alias)
-            elif merged and merged[-1].section_id == identity and _same_logical_section(merged[-1], section):
-                merged[-1] = _combine_sections(merged[-1], section)
-                continue
-            else:
-                # An explicitly repeated ID away from its original position is
-                # still kept in source order with its own record.
-                counter = 2
-                while f"{identity}~{counter}" in explicit:
-                    counter += 1
-                alias = f"{identity}~{counter}"
-                explicit.add(alias)
-                section = replace(section, section_id=alias)
-        elif identity:
-            seen_ids[identity] = section
-        if (merged and merged[-1].section_id not in conflicting_ids and section.section_id not in conflicting_ids
-                and _same_logical_section(merged[-1], section)):
-            merged[-1] = _combine_sections(merged[-1], section)
-        else:
-            merged.append(section)
-    return tuple(merged)
 
 
-_SYNTHESIS_NUMBER = re.compile(r"(?<![\w.])[+−-]?\d+(?:[.٫]\d+)?(?![\d.])")
 
 
-def _section_reference(section: NoteSection, position: int) -> str:
-    return section.section_id or f"@position:{position}"
 
 
-def _potential_value_conflicts(sections: Sequence[NoteSection]) -> list[MergeConflict]:
-    """Find literal value variants, not semantic contradictions or a winner."""
-    seen: dict[tuple[str, str], tuple[str, str]] = {}
-    conflicts: list[MergeConflict] = []
-    for index, section in enumerate(sections, 1):
-        ref = _section_reference(section, index)
-        facts = (*section.paragraphs, *section.bullets, *section.key_points, *section.formulas)
-        for fact in facts:
-            text = _literal_key(fact.rstrip("."))
-            numbers = tuple(_SYNTHESIS_NUMBER.finditer(text))
-            if len(numbers) != 1:
-                continue
-            match = numbers[0]
-            left, right = text[:match.start()], text[match.end():]
-            if not (left.strip() and right.strip()):
-                continue
-            value = "".join(str(unicodedata.decimal(c)) if c.isdecimal() else c for c in match[0])
-            value = value.replace("٫", ".").replace("−", "-").lstrip("+")
-            if "." in value:
-                value = value.rstrip("0").rstrip(".")
-            first_value, first_ref = seen.setdefault((left, right), (value, ref))
-            if first_value != value:
-                conflicts.append(MergeConflict("potential_value_conflict", (first_ref, ref)))
-    return conflicts
 
 
-def _merge_summaries(notes: list[StructuredNotes]) -> str:
-    # Whole summaries only: matching sentences can play different roles in
-    # their respective explanations, and punctuation is not a safe split.
-    return " ".join(_dedupe_by_key([item.summary for item in notes if item.summary], _literal_key))
 
 
-def _dedupe_glossary(notes: list[StructuredNotes]) -> tuple[GlossaryEntry, ...]:
-    by_key: dict[tuple[str, str, str], GlossaryEntry] = {}
-    for note in notes:
-        for entry in note.glossary:
-            key = (_literal_key(entry.term), _literal_key(entry.definition), _literal_key(entry.term_en))
-            by_key.setdefault(key, entry)
-    return tuple(by_key.values())
 
 
-def _dedupe_practice_questions(questions: Sequence[PracticeQuestion]) -> tuple[PracticeQuestion, ...]:
-    by_key: dict[tuple[str, str, str], PracticeQuestion] = {}
-    for item in questions:
-        key = (_literal_key(item.question), _literal_key(item.answer), item.kind)
-        by_key.setdefault(key, item)
-    return tuple(by_key.values())
 
 
-def _dedupe_tips(tips: Sequence[PracticalTip]) -> tuple[PracticalTip, ...]:
-    by_key: dict[tuple[str, str, str], PracticalTip] = {}
-    for tip in tips:
-        key = (_literal_key(tip.text), _literal_key(tip.basis), tip.kind)
-        by_key.setdefault(key, tip)
-    return tuple(by_key.values())
 
 
-def merge_structured_notes(notes: list[StructuredNotes]) -> StructuredNotes:
-    """Combine validated pieces in source order without paraphrasing their contents."""
-    if not notes:
-        raise StructuringError("پاسخ سرویس تولید جزوه خالی بود.")
-    conflicts = [conflict for item in notes for conflict in item.merge_conflicts
-                 if conflict.kind != "potential_value_conflict"]
-    sections = _merge_sections([section for item in notes for section in item.sections], conflicts)
-    conflicts.extend(_potential_value_conflicts(sections))
-    if len(notes) == 1:
-        if not notes[0].has_content:
-            raise StructuringError("ساختار جزوهٔ دریافتی خالی بود.")
-        only = notes[0]
-        diagnostics = tuple(dict.fromkeys(conflicts))
-        glossary = _dedupe_glossary(notes)
-        if glossary == only.glossary and diagnostics == only.merge_conflicts and len(sections) == len(only.sections) and all(
-            new is old for new, old in zip(sections, only.sections, strict=True)
-        ):
-            return only
-        return replace(only, sections=sections, merge_conflicts=diagnostics, glossary=glossary)
-    quality = max((item.quality_state for item in notes), key=lambda state: {
-        QUALITY_VERIFIED: 0, QUALITY_REPAIRED: 1, QUALITY_DEGRADED: 2, QUALITY_RECOVERED: 3,
-    }.get(state, 0))
-    merged = StructuredNotes(
-        quality_state=quality,
-        title=next((item.title for item in notes if item.title), ""),
-        subtitle=next((item.subtitle for item in notes if item.subtitle), ""),
-        summary=_merge_summaries(notes),
-        sections=sections,
-        merge_conflicts=tuple(dict.fromkeys(conflicts)),
-        input_ranges=tuple(dict.fromkeys(span for item in notes for span in item.input_ranges)),
-        semantic_recoveries=tuple(dict.fromkeys(event for item in notes for event in item.semantic_recoveries)),
-        failed_sections=tuple(dict.fromkeys(failure for item in notes for failure in item.failed_sections)),
-        key_points=_dedupe_by_key(
-            [point for item in notes for point in item.key_points], _literal_key
-        ),
-        glossary=_dedupe_glossary(notes),
-        # CR-3: every merged booklet is FULL, regardless of legacy stored values.
-        note_mode="full",
-        learning_objectives=_dedupe_by_key(
-            [item for note in notes for item in note.learning_objectives], _literal_key
-        ),
-        review_questions=_dedupe_by_key(
-            [item for note in notes for item in note.review_questions], _literal_key
-        ),
-        practice_questions=_dedupe_practice_questions(
-            [item for note in notes for item in note.practice_questions]
-        ),
-        practical_tips=_dedupe_tips([tip for note in notes for tip in note.practical_tips]),
-        common_mistakes=_dedupe_by_key(
-            [item for note in notes for item in note.common_mistakes], _literal_key
-        ),
-        final_review=_dedupe_by_key(
-            [item for note in notes for item in note.final_review], _literal_key
-        ),
-    )
-    if not merged.has_content:
-        raise StructuringError("ساختار جزوهٔ دریافتی خالی بود.")
-    return merged
 
 
 # ===========================================================================
@@ -1015,7 +757,6 @@ COMPLETENESS_THRESHOLD = 0.85
 #: A source unit counts as covered when a substantial share of its content words
 #: appears in the draft (or its topic clearly overlaps a section heading).
 COMPLETENESS_UNIT_RATIO = 0.65
-FINAL_SENTENCE_COVERAGE_FLOOR = 0.85
 #: Hard bound on targeted fill requests per booklet (a cost/loop guard).
 MAX_COVERAGE_GAPS = 6
 #: Characters of source text handed to one targeted fill request.
@@ -1071,23 +812,6 @@ _SLIDE_PREFIX = re.compile(
 _LESSON_LABEL_PREFIX = re.compile(r"^(\s*)[-*•]\s*درس\s*[:：]\s*", re.IGNORECASE)
 
 
-def instructional_source_text(source: str) -> str:
-    """Return source prose eligible for booklet grounding and fallback output.
-
-    Operational presentation labels remain in the archived source/transcript;
-    this projection only prevents them from becoming educational requirements or
-    visible booklet text. It intentionally does not remove ordinary dates,
-    numbers or speaker *content* embedded in lesson prose.
-    """
-    lines: list[str] = []
-    for line in str(source or "").splitlines():
-        if _SOURCE_METADATA_LINE.match(line):
-            continue
-        line = _SPEAKER_NOTE_PREFIX.sub(r"\1", line)
-        line = _SLIDE_PREFIX.sub(r"\1", line)
-        line = _LESSON_LABEL_PREFIX.sub(r"\1", line)
-        lines.append(line)
-    return "\n".join(lines).strip()
 
 
 def booklet_skeleton(notes: StructuredNotes) -> dict[str, bool]:
@@ -1270,59 +994,8 @@ async def fill_coverage_gaps(
 # ===========================================================================
 
 
-def section_payload(section: NoteSection) -> dict:
-    """One section as the compact payload: empty fields are omitted."""
-    item: dict = {"heading": section.heading}
-    if section.source_locators:
-        item["source_locators"] = list(section.source_locators)
-    if section.paragraphs:
-        item["paragraphs"] = list(section.paragraphs)
-    if section.bullets:
-        item["bullets"] = list(section.bullets)
-    if section.definitions:
-        item["definitions"] = [
-            {"term": d.term, "term_en": d.term_en, "definition": d.definition}
-            for d in section.definitions
-        ]
-    if section.examples:
-        item["examples"] = list(section.examples)
-    if section.steps:
-        item["steps"] = list(section.steps)
-    if section.formulas:
-        item["formulas"] = list(section.formulas)
-    if section.key_points:
-        item["key_points"] = list(section.key_points)
-    if section.all_tables:
-        item["tables"] = [
-            {
-                "caption": table.caption,
-                "headers": list(table.headers),
-                "rows": [list(row) for row in table.rows],
-            }
-            for table in section.all_tables
-        ]
-    if section.callouts:
-        item["callouts"] = [{"kind": c.kind, "text": c.text} for c in section.callouts]
-    return item
 
 
-def section_plain_text(section: NoteSection) -> str:
-    """All searchable text of a section, for deterministic relevance tests."""
-    parts: list[str] = [section.heading]
-    parts.extend(section.paragraphs)
-    parts.extend(section.bullets)
-    parts.extend(f"{d.term} {d.term_en} {d.definition}" for d in section.definitions)
-    parts.extend(section.examples)
-    parts.extend(section.steps)
-    parts.extend(section.formulas)
-    parts.extend(section.key_points)
-    for table in section.all_tables:
-        if table.caption:
-            parts.append(table.caption)
-        parts.append(" ".join(table.headers))
-        parts.extend(" ".join(row) for row in table.rows)
-    parts.extend(callout.text for callout in section.callouts)
-    return "\n".join(part for part in parts if part)
 
 
 def compact_notes_payload(notes: StructuredNotes) -> dict:
@@ -1462,285 +1135,22 @@ def compile_accepts(compiled: StructuredNotes, merged: StructuredNotes) -> bool:
 # ===========================================================================
 
 
-def _supported_by_source(text: str, source_words: frozenset[str], *, minimum: float) -> bool:
-    """Whether a model-written sentence is backed by the source's vocabulary.
-
-    Used for the two fields that invite outside knowledge —
-    ``learning_objectives`` and ``review_questions``. A field whose content
-    words are largely absent from the lecture is not "derived from the text";
-    it is the model's own study advice, and the strict policy drops it.
-    """
-    words = content_words(text)
-    if not words:
-        return False
-    return len(words & source_words) / len(words) >= minimum
 
 
-def gate_notes(
-    notes: StructuredNotes,
-    source: str,
-    *,
-    strict: bool = True,
-    mode: str = "full",
-) -> tuple[StructuredNotes, NoteQualityReport]:
-    """Drop what the source cannot support, then audit what remains.
-
-    * a table with an untraceable numeric cell — or with more than a quarter of
-      its text cells untraceable — is removed (it is never "fixed");
-    * a practical tip without a verbatim basis is removed;
-    * objectives and review questions without source vocabulary are removed;
-    * the surviving document is audited for omissions and fabrications.
-
-    Dropping is deliberately preferred to rewriting: a table or tip that fails
-    the check carries the exact failure the check exists for, and the prose
-    still states the fact (the audit reports it as missing if it does not).
-
-    With ``strict=False`` the validators still run and the counters still say
-    what *would* be dropped, but nothing is removed and no objective or review
-    question is filtered. That is the ``warn`` mode: an audit of the real
-    deployment without any effect on what the user receives.
-    """
-    resolved_mode = resolve_note_mode(mode)
-    source = instructional_source_text(source)
-    source_index = build_source_index(source)
-    source_words = source_index.masked_words
-    tables_seen = tables_accepted = tips_seen = tips_accepted = 0
-    locators_rejected = 0
-    dropped_cells: list[str] = []
-    sections: list[NoteSection] = []
-    for section in notes.sections:
-        accepted_tables: list[NoteTable] = []
-        for table in section.all_tables:
-            tables_seen += 1
-            verdict = validate_table(table, source, source_index=source_index)
-            if not verdict.accepted:
-                dropped_cells.extend(verdict.failed_cells)
-                logger.info(
-                    "note table%s reason=%s cells=%d",
-                    " dropped" if strict else " would be dropped",
-                    verdict.reason,
-                    len(verdict.failed_cells),
-                )
-                if strict:
-                    continue
-            else:
-                tables_accepted += 1
-            accepted_tables.append(table)
-        locators = tuple(
-            locator for locator in section.source_locators
-            if normalize_for_compare(locator) in source_index.compare_source
-        )
-        locators_rejected += len(section.source_locators) - len(locators)
-        cleaned_section = replace(
-            section,
-            table=accepted_tables[0] if accepted_tables else None,
-            tables=tuple(accepted_tables[1:]),
-            source_locators=locators if strict else section.source_locators,
-        )
-        if cleaned_section.has_content or not strict:
-            sections.append(cleaned_section)
-
-    tips: list[PracticalTip] = []
-    for tip in notes.practical_tips:
-        tips_seen += 1
-        if not validate_tip(tip, source, source_index=source_index):
-            logger.info(
-                "note tip%s: basis not found in the source",
-                " dropped" if strict else " would be dropped",
-            )
-            if strict:
-                continue
-        else:
-            tips_accepted += 1
-        tips.append(tip)
-
-    objectives = notes.learning_objectives
-    review_questions = notes.review_questions
-    if strict:
-        objectives = tuple(
-            item
-            for item in objectives
-            if _supported_by_source(item, source_words, minimum=0.7)
-        )
-        review_questions = tuple(
-            item
-            for item in review_questions
-            if _supported_by_source(item, source_words, minimum=0.6)
-        )
-
-    gated = replace(
-        notes,
-        sections=tuple(sections),
-        # The model emits its tips in importance order; the cap keeps the first
-        # ones. Sorting by ``len(basis)`` (the old behaviour) promoted tips with
-        # the longest justification, not the most useful advice.
-        practical_tips=tuple(tips[:MAX_PRACTICAL_TIPS] if strict else tips),
-        learning_objectives=objectives,
-        review_questions=review_questions,
-    )
-    audit = audit_notes(source, gated, source_index=source_index)
-    report = NoteQualityReport(
-        audit=audit,
-        coverage=sentence_coverage(source, gated, source_index=source_index),
-        tables_seen=tables_seen,
-        tables_accepted=tables_accepted,
-        tables_rejected=tables_seen - tables_accepted,
-        tips_seen=tips_seen,
-        tips_accepted=tips_accepted,
-        tips_rejected=tips_seen - tips_accepted,
-        objectives_dropped=len(notes.learning_objectives) - len(objectives),
-        review_questions_dropped=len(notes.review_questions) - len(review_questions),
-        locators_rejected=locators_rejected,
-        dropped_cells=tuple(dict.fromkeys(dropped_cells)),
-        # The signal audit only sees numbers, dates, Latin terms and URLs; this
-        # is what an invented Persian-only sentence has to pass as well.
-        unsupported_claims=prose_claim_evidence(
-            source, gated, source_index=source_index
-        ),
-    )
-    logger.info("note quality %s mode=%s", report.summary(), resolved_mode)
-    return gated, report
 
 
-def notes_need_repair(report: NoteQualityReport, *, mode: str = "full") -> bool:
-    """Whether a bounded repair request is justified.
-
-    A fabrication always is (faithfulness is a hard gate). Missing numbers are
-    a defect below the mode's recall floor, not a matter of taste. Prose
-    coverage is a soft signal: it only asks for repair when it is clearly low,
-    so a legitimately paraphrased booklet is not sent again.
-    """
-    number_floor, term_floor = coverage_thresholds(resolve_note_mode(mode))
-    audit = report.audit
-    return bool(
-        audit.fabricated
-        or report.unsupported_claims
-        or audit.number_coverage < number_floor
-        or audit.term_coverage < term_floor
-        or report.coverage.ratio < FINAL_SENTENCE_COVERAGE_FLOOR
-    )
 
 
-def safety_failure(report: NoteQualityReport) -> str | None:
-    """Return an unsupported-claim failure that cannot wait for coverage fill."""
-    if report.audit.fabricated:
-        return "unsupported_facts"
-    if report.unsupported_claims:
-        return "unsupported_claims"
-    return None
 
 
-def acceptance_failure(report: NoteQualityReport) -> str | None:
-    """Return the critical grounding/completeness defect, if any.
-
-    The final gate is intentionally stricter than a repair hint: a delivery
-    cannot claim to be a complete booklet while it has lost a source number,
-    technical term, or a material share of instructional units.  Callers use a
-    bounded repair first and then the source-preserving fallback rather than
-    silently delivering a partial synthesis.
-    """
-    if safety := safety_failure(report):
-        return safety
-    number_floor, term_floor = coverage_thresholds("full")
-    if report.audit.number_coverage < number_floor:
-        return "missing_numbers"
-    if report.audit.term_coverage < term_floor:
-        return "missing_terms"
-    if report.coverage.ratio < FINAL_SENTENCE_COVERAGE_FLOOR:
-        return "low_instructional_coverage"
-    return None
 
 
-_BOOKLET_TIMELINE_MARKER = re.compile(
-    r"(?:\[|\(|در\s+(?:دقیقه|ثانیه|زمان))\s*[0-9۰-۹٠-٩]{1,3}\s*[:٫]\s*[0-9۰-۹٠-٩]{2}"
-)
-_BOOKLET_SPEAKER_MARKER = re.compile(
-    r"(?:یادداشت\s+گوینده\s*[:：]|(?:گوینده|speaker)\s*[:：]|"
-    r"گوینده(?:ٔ|\s+)\s*[0-9۰-۹٠-٩]+|speaker\s*\d+|"
-    r"(?:استاد|سخنران|گوینده)\s+(?:گفت|ذکر کرد|بیان کرد|اشاره کرد))",
-    re.IGNORECASE,
-)
-_BOOKLET_SOURCE_METADATA_MARKER = re.compile(
-    r"(?:نیم[\s‌-]*سال\s*[:：]|اسلاید\s*[0-9۰-۹٠-٩]+)",
-    re.IGNORECASE,
-)
 
 
-def booklet_output_violations(notes: StructuredNotes) -> tuple[str, ...]:
-    """Detect transcript/timeline leakage in educational content, not STT data."""
-    if any(name in FORBIDDEN_BOOKLET_METADATA_FIELDS for name in notes.__dataclass_fields__):
-        return ("forbidden_booklet_field",)
-    violations: list[str] = []
-    text = json.dumps(notes.to_payload(), ensure_ascii=False)
-    if _BOOKLET_TIMELINE_MARKER.search(text):
-        violations.append("timeline_marker")
-    if _BOOKLET_SPEAKER_MARKER.search(text):
-        violations.append("speaker_reference")
-    # Attachments in the provenance field (e.g. «اسلاید ۱») are legitimate
-    # and validated against source blocks separately. Only reject them when
-    # a writer leaks them into instructional content or global metadata.
-    if _BOOKLET_SOURCE_METADATA_MARKER.search(text):
-        content = notes.to_payload()
-        for section in content["sections"]:
-            section.pop("source_locators", None)
-        if _BOOKLET_SOURCE_METADATA_MARKER.search(json.dumps(content, ensure_ascii=False)):
-            violations.append("source_metadata_reference")
-    return tuple(dict.fromkeys(violations))
 
 
-def structurally_valid_booklet(notes: StructuredNotes) -> bool:
-    """Mandatory schema/content check shared by renderers and final acceptance."""
-    if not notes.title.strip() or normalize_for_compare(notes.title) in _GENERIC_BOOKLET_TITLES:
-        return False
-    if not notes.sections or not notes.has_content or not notes.final_review:
-        return False
-    if booklet_output_violations(notes):
-        return False
-    for section in notes.sections:
-        if not section.heading.strip():
-            return False
-        if not section_plain_text(replace(section, heading="")).strip():
-            return False
-    return True
 
 
-def enforce_final_acceptance(
-    notes: StructuredNotes,
-    report: NoteQualityReport,
-    *,
-    mode: str = "full",
-    stage: str = "final",
-    allow_incomplete: bool = False,
-    check_grounding: bool = True,
-) -> StructuredNotes:
-    """Return *notes*, or raise :class:`NoteQualityError`.
-
-    This is the final strict gate for an accepted synthesis baseline. Optional
-    editorial edits must subsequently preserve the artifact and pass the same checks.
-    ``allow_incomplete`` permits safe partial delivery; completeness still has
-    a separate report. ``stage`` is diagnostic only.
-    """
-    reason = ((safety_failure(report) if allow_incomplete else acceptance_failure(report))
-              if check_grounding else None)
-    if reason is None and not structurally_valid_booklet(notes):
-        violations = booklet_output_violations(notes)
-        reason = violations[0] if violations else "invalid_booklet_structure"
-    if reason is None:
-        return notes
-    logger.warning(
-        "note acceptance rejected stage=%s reason=%s fabricated=%d missing=%d mode=%s",
-        stage,
-        reason,
-        len(report.audit.fabricated),
-        len(report.audit.missing),
-        resolve_note_mode(mode),
-    )
-    raise NoteQualityError(
-        "جزوهٔ ساخته‌شده با متن منبع راستی‌آزمایی نشد؛ تحویل داده نمی‌شود و "
-        "متن خام درس در دسترس است.",
-        reason=reason,
-        fabricated=len(report.audit.fabricated),
-    )
 
 
 def _iter_section_text_fields(section: NoteSection, section_index: int):
@@ -2333,173 +1743,14 @@ def repair_improves(candidate: NoteQualityReport, current: NoteQualityReport) ->
     )
 
 
-_FALLBACK_LOCATOR = re.compile(r"\[([^\]\n]{1,120})\]")
-_FALLBACK_HEADING = re.compile(r"^\s*#{1,6}\s+([^\n]{1,200})", re.MULTILINE)
-_GENERIC_BOOKLET_TITLES = frozenset(
-    normalize_for_compare(value)
-    for value in ("جزوه", "جزوهٔ منبع", "جزوهٔ کلاس", "درس", "عنوان", "عنوان جزوه", "untitled")
-)
 
 
-def is_usable_transcript(source: str) -> bool:
-    """Whether source has any readable substance for a source-only booklet.
-
-    Keep this deliberately permissive: short, valid spoken passages must not be
-    rejected by a completeness heuristic. Strip only pure locator/structural
-    scaffolding, then require at least one word or hard source signal.
-    """
-    raw = (source or "").strip()
-    if not raw:
-        return False
-    material = _FALLBACK_LOCATOR.sub(" ", raw)
-    material = mask_structural(material)
-    material = re.sub(
-        r"(?:متن پیاده.?سازی.?شده.? صدای ارائه|گفتار بدون نگاشت مطمئن به اسلاید)",
-        " ", material, flags=re.IGNORECASE,
-    )
-    folded = normalize_for_compare(material)
-    return bool(content_words(folded) or extract_signals(material))
 
 
-def _fallback_title(source: str) -> str:
-    """Derive a short source-only title; never invent a subject label."""
-    for match in _FALLBACK_HEADING.finditer(source):
-        candidate = match.group(1).strip()
-        if not candidate or re.search(r"متن پیاده.?سازی|گفتار بدون نگاشت", candidate):
-            continue
-        candidate = re.sub(r"^(?:ادامهٔ\s+)?اسلاید\s+[0-9۰-۹٠-٩]+\s*[—–-]?\s*", "", candidate)
-        candidate = candidate.strip(" —–-:#")
-        if candidate:
-            return f"جزوهٔ {candidate[:80]}"
-    first = next((item.strip() for item in split_sentences(source) if item.strip()), "")
-    if not first:
-        first = next((line.strip() for line in source.splitlines() if line.strip()), "")
-    first = re.sub(r"^\s*#{1,6}\s*", "", first)
-    first = re.sub(r"\[[^\]\n]{1,120}\]", "", first).strip()
-    words = first.split()[:9]
-    subject = " ".join(words).strip(" .،؛:؟!?—–-")
-    return f"جزوهٔ {subject}" if subject else "جزوهٔ متن آموزشی"
 
 
-def _fallback_piece_boundaries(text: str, *, maximum: int = MAX_TEXT_CHARS) -> list[str]:
-    """Split only at source whitespace/sentence boundaries without dropping text."""
-    source = text.strip()
-    if not source:
-        return []
-    pieces: list[str] = []
-    cursor = 0
-    while cursor < len(source):
-        end = min(len(source), cursor + maximum)
-        if end < len(source):
-            boundary = max(
-                source.rfind("\n\n", cursor + maximum // 2, end),
-                source.rfind("\n", cursor + maximum // 2, end),
-                source.rfind(". ", cursor + maximum // 2, end),
-                source.rfind("؟", cursor + maximum // 2, end),
-                source.rfind("!", cursor + maximum // 2, end),
-                source.rfind(" ", cursor + maximum // 2, end),
-            )
-            if boundary > cursor:
-                end = boundary + (1 if source[boundary:boundary + 2] == ". " else 0)
-        part = source[cursor:end].strip()
-        if part:
-            pieces.append(part)
-        cursor = end
-        while cursor < len(source) and source[cursor].isspace():
-            cursor += 1
-    return pieces
 
 
-def deterministic_fallback_notes(
-    source: str,
-    *,
-    title: str = "",
-    section_offset: int = 0,
-) -> StructuredNotes:
-    """Build a renderer-safe, source-preserving booklet with no LLM inference.
-
-    This is deliberately *not* a summary: every non-empty source paragraph is
-    retained in source order. Existing source headings are reused; otherwise a
-    neutral Persian ``بخش N`` heading is created. Exact bracket locators remain
-    both in the content and section metadata, so the fallback never invents a
-    citation while still being usable in the DOCX/PDF renderers.
-    """
-    raw = instructional_source_text(source)
-    if not is_usable_transcript(raw):
-        raise StructuringError("متن پیاده‌سازی‌شده برای ساخت جزوه محتوای قابل‌استفاده‌ای نداشت.")
-    paragraphs: list[str] = []
-    for block in re.split(r"\n\s*\n+", raw):
-        paragraphs.extend(_fallback_piece_boundaries(block))
-    if not paragraphs:
-        raise StructuringError("متن ورودی قابل‌استفاده نبود.")
-    sections: list[NoteSection] = []
-    pending: list[str] = []
-    pending_chars = 0
-    current_heading = ""
-    deferred_heading = ""
-
-    def flush() -> None:
-        nonlocal pending, pending_chars, current_heading, deferred_heading
-        if not pending and deferred_heading:
-            pending.append(deferred_heading)
-            deferred_heading = ""
-        if not pending:
-            current_heading = ""
-            deferred_heading = ""
-            return
-        number = section_offset + len(sections) + 1
-        heading = current_heading or f"بخش {to_persian_digits(number)}"
-        locators = tuple(
-            dict.fromkeys(
-                " ".join(match.group(1).split())
-                for paragraph in pending
-                for match in _FALLBACK_LOCATOR.finditer(paragraph)
-            )
-        )
-        sections.append(
-            NoteSection(heading=heading, paragraphs=tuple(pending), source_locators=locators)
-        )
-        pending = []
-        pending_chars = 0
-        current_heading = ""
-        deferred_heading = ""
-
-    for paragraph in paragraphs:
-        match = _FALLBACK_HEADING.match(paragraph)
-        paragraph_heading = match.group(1).strip() if match else ""
-        # Use a real Markdown heading as the section title without duplicating
-        # raw ``##`` markup inside body paragraphs when body content follows.
-        if paragraph_heading and (pending or deferred_heading):
-            flush()
-        if paragraph_heading:
-            current_heading = paragraph_heading
-            remainder = paragraph[match.end():].strip() if match else ""
-            if not remainder:
-                deferred_heading = paragraph_heading
-                continue
-            paragraph = remainder
-        deferred_heading = ""
-        if pending and pending_chars + len(paragraph) + 2 > MAX_TEXT_CHARS:
-            flush()
-        pending.append(paragraph)
-        pending_chars += len(paragraph) + 2
-    flush()
-    if not sections:
-        raise StructuringError("متن ورودی قابل‌استفاده نبود.")
-    # The fallback is intentionally source-preserving rather than pretending to
-    # be a synthesized study guide. Its closing review is a verbatim source
-    # passage so the canonical rendering contract remains complete without an
-    # invented recap.
-    review_source = next(
-        (paragraph for section in reversed(sections) for paragraph in reversed(section.paragraphs) if paragraph),
-        "",
-    )
-    return StructuredNotes(
-        title=title.strip() or _fallback_title(raw),
-        sections=tuple(sections),
-        final_review=(review_source,) if review_source else (),
-        quality_state=QUALITY_RECOVERED,
-    )
 
 
 def ensure_structured_booklet(notes: StructuredNotes, source: str) -> StructuredNotes:
