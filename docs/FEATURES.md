@@ -9,6 +9,7 @@
 - **Full Booklet (`📘 جزوهٔ کامل — Word + PDF`)**: Source-grounded structured notes exported as Word, PDF, and an interactive HTML review sheet.
 - **Quick Review (`⚡ مرور سریع — Word + PDF`)**: Condensed study summary in Word and PDF.
 - **Interactive Quizzes**: Multiple-choice and review questions generated from document content, playable in the Telegram Mini App.
+- **Complete processing**: a long source is never truncated to fit a model request — it is chunked, every chunk is processed, and the result is verified against the full source before delivery. See [the booklet pipeline](BOOKLET_PIPELINE.md).
 
 ## 3. Free Office (`آفیس رایگان`)
 - Accepts multi-message pasted text or text files (`.txt`, `.md`, `.markdown`, `.csv`, `.tsv`).

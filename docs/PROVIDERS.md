@@ -97,6 +97,13 @@ reference context window for the output budget. Verify current model
 documentation and entitlement before changing a deployment. Offline tests do
 not verify live compatibility.
 
+These are **model request / model output** budgets, not a source limit. A
+provider that cannot accept the whole source does not cause the source to be
+truncated: the pipeline chunks it deterministically, processes every chunk and
+merges the outputs. The limit taxonomy (SOURCE / MODEL REQUEST / MODEL OUTPUT
+/ PACKING / DELIVERY / UI) and the full catalogue are in
+[BOOKLET_PIPELINE.md §4](BOOKLET_PIPELINE.md#4-the-limit-taxonomy).
+
 ### Quota budgets and reliability
 
 AvalAI defaults: **35 RPM, 750000 TPM, 3 in flight**. OpenRouter defaults:
@@ -161,6 +168,11 @@ then chapter and final outlines. Over-budget or invalid proposals never
 truncate or replace the approved baseline. A failed map unit uses its local
 source-preserving fallback when enabled; otherwise the booklet is withheld
 rather than silently delivering only the successful sections.
+
+The full generation workflow — including the source-coverage invariant that
+guarantees the canonical source is processed completely, the Global Outline
+stage, the section contract, the repair loop and the failure behaviour — is
+documented in **[BOOKLET_PIPELINE.md](BOOKLET_PIPELINE.md)**.
 
 | Outcome | Rule | Result |
 | --- | --- | --- |
