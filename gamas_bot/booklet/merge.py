@@ -273,6 +273,73 @@ def _potential_value_conflicts(sections: Sequence[NoteSection]) -> list[MergeCon
                 conflicts.append(MergeConflict("potential_value_conflict", (first_ref, ref)))
     return conflicts
 
+_MIN_CROSS_SECTION_DEDUPE_CHARS = 40
+_NEGATION_MARKERS = re.compile(
+    r"(?:نباید|نیست|ندارد|ممنوع|منع\s+مصرف|کاهش\s+می‌دهد|مهار\s+می‌کند|"
+    r"\b(?:not|never|no|contraindicated|decreases|inhibits|avoid)\b)",
+    re.I,
+)
+
+
+def _definition_conflicts(sections: Sequence[NoteSection]) -> list[MergeConflict]:
+    """Detect contradictory definitions for the same term across different sections.
+
+    Records a :class:`MergeConflict` with ``kind="definition_conflict"`` when two
+    different sections define the exact same term with conflicting numeric values
+    or opposite polarity/negation markers. Both definitions are preserved.
+    """
+    seen: dict[str, tuple[str, tuple[str, ...], bool, str]] = {}
+    conflicts: list[MergeConflict] = []
+    for index, section in enumerate(sections, 1):
+        ref = _section_reference(section, index)
+        for entry in section.definitions:
+            term_key = _literal_key(entry.term).lower()
+            defn_text = _literal_key(entry.definition)
+            if not term_key or not defn_text:
+                continue
+            nums = tuple(
+                "".join(str(unicodedata.decimal(c)) if c.isdecimal() else c for c in m[0])
+                .replace("٫", ".")
+                .replace("−", "-")
+                .lstrip("+")
+                for m in _SYNTHESIS_NUMBER.finditer(defn_text)
+            )
+            negated = bool(_NEGATION_MARKERS.search(defn_text))
+            prev = seen.get(term_key)
+            if prev is None:
+                seen[term_key] = (defn_text, nums, negated, ref)
+                continue
+            prev_text, prev_nums, prev_negated, prev_ref = prev
+            if prev_ref == ref or prev_text == defn_text:
+                continue
+            if (nums and prev_nums and nums != prev_nums) or (negated != prev_negated):
+                conflicts.append(MergeConflict("definition_conflict", (prev_ref, ref)))
+    return conflicts
+
+
+def _repeated_content_conflicts(sections: Sequence[NoteSection]) -> list[MergeConflict]:
+    """Detect exact verbatim paragraph/bullet repeats across distinct sections.
+
+    Records a :class:`MergeConflict` with ``kind="repeated_content"`` for any
+    verbatim repeat of length >= 40 chars across two different sections, without
+    deleting content from either section.
+    """
+    if len(sections) <= 1:
+        return []
+    seen: dict[str, str] = {}
+    conflicts: list[MergeConflict] = []
+    for index, section in enumerate(sections, 1):
+        ref = _section_reference(section, index)
+        for item in (*section.paragraphs, *section.bullets):
+            key = _literal_key(item)
+            if len(key) < _MIN_CROSS_SECTION_DEDUPE_CHARS:
+                continue
+            first_ref = seen.setdefault(key, ref)
+            if first_ref != ref:
+                conflicts.append(MergeConflict("repeated_content", (first_ref, ref)))
+    return conflicts
+
+
 def _merge_summaries(notes: list[StructuredNotes]) -> str:
     # Whole summaries only: matching sentences can play different roles in
     # their respective explanations, and punctuation is not a safe split.
@@ -305,9 +372,11 @@ def merge_structured_notes(notes: list[StructuredNotes]) -> StructuredNotes:
     if not notes:
         raise StructuringError("پاسخ سرویس تولید جزوه خالی بود.")
     conflicts = [conflict for item in notes for conflict in item.merge_conflicts
-                 if conflict.kind != "potential_value_conflict"]
+                 if conflict.kind not in ("potential_value_conflict", "definition_conflict", "repeated_content")]
     sections = _merge_sections([section for item in notes for section in item.sections], conflicts)
     conflicts.extend(_potential_value_conflicts(sections))
+    conflicts.extend(_definition_conflicts(sections))
+    conflicts.extend(_repeated_content_conflicts(sections))
     if len(notes) == 1:
         if not notes[0].has_content:
             raise StructuringError("ساختار جزوهٔ دریافتی خالی بود.")

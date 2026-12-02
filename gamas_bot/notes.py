@@ -116,6 +116,7 @@ from .semantic_segments import (
     SemanticSource,
     SemanticUnit,
     build_semantic_topics,
+    chapter_map_for_plan,
     pack_semantic_units,
 )
 from .textnorm import normalize_for_compare
@@ -1972,6 +1973,44 @@ def _section_provenance(notes: StructuredNotes, source: SemanticSource, unit: Se
     ) for index, section in enumerate(notes.sections, 1)))
 
 
+_MAX_SHARED_TERMINOLOGY = 16
+
+
+def _chapter_for_topic(topic: PlannedTopic, plan: ContentPlan) -> dict[str, str] | None:
+    """Resolve the chapter (id + title) for ``topic`` from Global Outline or plan hierarchy."""
+    raw_outline = dict(plan.metadata).get("global_outline")
+    if raw_outline:
+        try:
+            artifact = json.loads(raw_outline)
+            outline = artifact.get("outline") if isinstance(artifact, dict) else None
+            chapters = outline.get("chapters") if isinstance(outline, dict) else None
+            if isinstance(chapters, list):
+                for chapter_idx, chapter in enumerate(chapters, 1):
+                    if not isinstance(chapter, dict):
+                        continue
+                    ch_title = str(chapter.get("title") or "").strip()
+                    ch_id = str(chapter.get("id") or f"ch{chapter_idx:02d}").strip()
+                    for item in chapter.get("topics") or ():
+                        if not isinstance(item, dict):
+                            continue
+                        if item.get("id") == topic.id or (
+                            ch_title and str(item.get("title") or "").strip() == topic.title
+                        ):
+                            if ch_title:
+                                return {"id": ch_id, "title": ch_title}
+        except (ValueError, TypeError, KeyError):
+            pass
+    by_id = {item.id: item for item in plan.topics}
+    root = topic
+    seen: set[str] = {root.id}
+    while root.parent_id and root.parent_id in by_id and root.parent_id not in seen:
+        root = by_id[root.parent_id]
+        seen.add(root.id)
+    if root.title:
+        return {"id": root.id, "title": root.title}
+    return None
+
+
 def _section_prompt_metadata(
     topic: PlannedTopic,
     plan: ContentPlan,
@@ -2022,17 +2061,72 @@ def _section_prompt_metadata(
     required_dimensions = tuple(dict.fromkeys(dimensions))
     if required_dimensions:
         must_preserve["dimensions"] = required_dimensions
+
+    by_id = {item.id: item for item in plan.topics}
+    prev_topic = plan.topics[position - 2] if position > 1 else None
+    next_topic = plan.topics[position] if position < len(plan.topics) else None
+
+    dependencies = [
+        {"id": dep_id, "title": by_id[dep_id].title}
+        for dep_id in topic.depends_on
+        if dep_id in by_id and by_id[dep_id].title
+    ]
+
+    # Collect compact shared canonical terminology: only terms that appear in
+    # at least two topics across the plan (genuinely shared booklet terms), so
+    # single-topic tokens never leak into an unrelated unit's prompt.
+    term_counts: dict[str, int] = {}
+    for item in plan.topics:
+        for term in dict.fromkeys(item.critical_terms):
+            if term:
+                term_counts[term] = term_counts.get(term, 0) + 1
+    shared_terms: list[str] = []
+    for neighbor in (
+        *(by_id[d] for d in topic.depends_on if d in by_id),
+        *(item for item in (prev_topic, next_topic) if item is not None),
+        *plan.topics,
+    ):
+        for term in neighbor.critical_terms:
+            if term and term_counts.get(term, 0) >= 2 and term not in shared_terms:
+                shared_terms.append(term)
+                if len(shared_terms) >= _MAX_SHARED_TERMINOLOGY:
+                    break
+        if len(shared_terms) >= _MAX_SHARED_TERMINOLOGY:
+            break
+
+    topic_payload: dict[str, object] = {
+        "id": topic.id,
+        "title": topic.title,
+        "parent_id": topic.parent_id,
+        "dimensions_if_evidenced": topic.required_dimensions,
+        "must_preserve": must_preserve,
+    }
+    if dependencies:
+        topic_payload["depends_on"] = dependencies
+
+    plan_payload: dict[str, object] = {
+        "position": position,
+        "topic_count": len(plan.topics),
+        "previous_id": prev_topic.id if prev_topic is not None else None,
+        "next_id": next_topic.id if next_topic is not None else None,
+    }
+    if prev_topic is not None and prev_topic.title:
+        plan_payload["previous_title"] = prev_topic.title
+    if next_topic is not None and next_topic.title:
+        plan_payload["next_title"] = next_topic.title
+    chapter = _chapter_for_topic(topic, plan)
+    if chapter is not None:
+        plan_payload["chapter"] = chapter
+    if shared_terms:
+        plan_payload["shared_terminology"] = tuple(shared_terms)
+
     payload: dict[str, object] = {
-        "topic": {"id": topic.id, "title": topic.title, "parent_id": topic.parent_id,
-                  "dimensions_if_evidenced": topic.required_dimensions,
-                  "must_preserve": must_preserve},
-        "plan": {"position": position, "topic_count": len(plan.topics),
-                 "previous_id": plan.topics[position - 2].id if position > 1 else None,
-                 "next_id": plan.topics[position].id if position < len(plan.topics) else None},
+        "topic": topic_payload,
+        "plan": plan_payload,
         "strict_grounding": strict,
     }
     if topic.description and (not source_body or topic.description in source_body):
-        payload["topic"]["expected_content"] = topic.description
+        topic_payload["expected_content"] = topic.description
     if len(packed_topics) > 1:
         payload["packed_topics"] = [
             {"id": item.id, "title": item.title, **({"parent_id": item.parent_id} if item.parent_id else {})}
@@ -2570,8 +2664,22 @@ async def _structure_booklet(
             return len(text) <= unit_char_limit and estimate_tokens(text, chars_per_token=ratio) <= body_budget
 
         fitted = source.fit(topics, fits_body, max_probe_chars=unit_char_limit)
-        units = (pack_semantic_units(source, fitted, target_chars=pack_target, fits=fits_body)
-                 if pack_target > 0 and len(fitted) > 1 else fitted)
+        chapter_map = (
+            chapter_map_for_plan(active_plan)
+            if "global_outline" in dict(active_plan.metadata)
+            else None
+        )
+        units = (
+            pack_semantic_units(
+                source,
+                fitted,
+                target_chars=pack_target,
+                fits=fits_body,
+                chapter_by_topic=chapter_map,
+            )
+            if pack_target > 0 and len(fitted) > 1
+            else fitted
+        )
         telemetry = current_telemetry()
         if telemetry is not None:
             telemetry.record_units(len(topics), len(units))
