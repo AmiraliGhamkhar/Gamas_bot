@@ -194,16 +194,29 @@ section carries:
 * its verification status (the `VerificationReport`).
 
 Each writer request carries explicit, per-topic **content expectations** under
-`must_preserve`: the critical terminology (`critical_terms`) and important
-numbers (`important_numbers`) the section must not drop, plus `expected_content`
-(the topic description). These are scoped to the unit's own source body, so a
-packed or split leaf is only asked to preserve the signals that actually appear
-in the source range it owns — never a sibling topic's terms. Source-grounded
-facts (`important_facts`) are deliberately omitted from the metadata because they
-are full source sentences already carried in the source body; repeating them
-would inflate the request budget without adding information. The model is
-therefore told exactly what educational content has to survive, instead of being
-left to notice every critical term or number on its own.
+`must_preserve`: the critical terminology (`critical_terms`), the important
+numbers (`important_numbers`) and the pedagogical dimensions the plan derived
+from the source (`required_dimensions`) that the section must not drop, plus
+`expected_content` (the topic description). These are scoped to the unit's own
+source body, so a packed or split leaf is only asked to preserve the signals that
+actually appear in the source range it owns — never a sibling topic's terms.
+Source-grounded facts (`important_facts`) are deliberately omitted from the
+metadata because they are full source sentences already carried in the source
+body; repeating them would inflate the request budget without adding information.
+The model is therefore told exactly what educational content has to survive,
+instead of being left to notice every critical term, number or dimension on its
+own.
+
+The request is a *completeness* contract, not a summary contract. The static
+agent prompt states it once, for every kind of request: only verbatim repetition
+and content-free filler may be removed, no fixed source-to-output ratio exists,
+and a section that is too large is divided into continuous sub-sections rather
+than shortened. The only length wording that remains is scoped to the `summary`
+field, which is a distinct condensed artifact; `paragraphs`, `bullets`,
+`definitions`, `examples`, `steps`, `formulas` and tables are written in full.
+Whether a request carries one part or many is decided by the existing
+provider-aware packing (`note_chunk_chars`, `note_pack_target_chars`) and by the
+typed overflow split; no prompt adds or removes a generation unit.
 
 A section is **not** successful merely because the model returned valid JSON.
 It must also satisfy the coverage and quality checks.
@@ -300,6 +313,43 @@ coverage cannot be measured. The pipeline records that in
 `PipelineTrace.coverage_unverifiable` instead of raising, because the
 range-tracked generator always attaches provenance and `with_provenance`
 already refuses to hand over a non-partition.
+
+### 3.2 Range coverage is not booklet completeness
+
+The invariant above proves only that every source character was *assigned to a
+request*. It says nothing about whether the resulting text kept the topics,
+concepts and details the source taught, and a model can receive a whole range
+and still drop a definition or a measured value.
+
+`gamas_bot/booklet/completeness.py` therefore measures three **independent**
+dimensions and never blends them into one number:
+
+| Dimension | Question | What decides it |
+| --- | --- | --- |
+| **Range** | Did every relevant range get a processing assignment *and* a provenance path into the booklet? | `build_coverage` over `input_ranges` (processing) plus the per-block citation recorded on sections (provenance). A processed block no content-bearing section cites, or a citation outside the processed ranges, is a defect. |
+| **Semantic** | Are the plan's topics, concepts, dimensions and prerequisites represented? | Per planned topic: a content-bearing node exists, the planned concepts appear, the required pedagogical dimensions exist, and prerequisites precede the topic. |
+| **Detail** | Are the important supporting details preserved? | Per planned topic: `important_numbers` (values, dates, units), `critical_terms` (terminology), `important_facts` (extracted definitions, formulas, other statements) and the plan's global terminology. |
+
+Rules that make the dimensions trustworthy:
+
+* **Independent verdicts.** `BookletCompleteness.passed` is
+  `range.complete and semantic.complete and detail.complete`. There is no
+  weighted score, so perfect range coverage cannot outvote a missing topic.
+* **Traceable defects.** Every omission names its dimension, its `topic_id`,
+  its `section_id`/`section_index` when a node owns it, and the exact
+  `source_blocks`/`source_ranges` it was planned from. Codes are
+  `missing_range`, `unreferenced_block`, `invalid_reference`,
+  `missing_provenance`, `missing_topic`, `missing_concept`,
+  `missing_dimension`, `topic_order`, `missing_number`, `missing_term` and
+  `missing_detail`.
+* **Deterministic and source-grounded.** Presence is decided by the existing
+  evidence layer (signal extraction, unit compatibility, registered
+  terminology aliases) and by the plan's own detectors. No provider call and no
+  LLM self-assessment is involved.
+* **Reported, not gating (yet).** `verification.diagnose` fills
+  `VerificationAnswer.completeness` and `pipeline.PipelineTrace.completeness`
+  beside the existing range answer. The delivery decision is unchanged: the
+  dimensions add traceability without relaxing or duplicating a gate.
 
 ---
 
@@ -433,6 +483,10 @@ The evidence stack behind it is split by responsibility in
 `gamas_bot/notes_evidence.py` remains a compatibility facade: every previous
 name (including the private helpers) is still importable.
 
+`VerificationAnswer.completeness` additionally carries the three dimensions of
+§3.2 (`BookletCompleteness`), and `PipelineTrace.completeness` records them for
+every run. `diagnose(..., measure_completeness=False)` skips that extra pass.
+
 ---
 
 ## 8. Fallback behaviour
@@ -476,6 +530,7 @@ booklet is never presented as complete.
 ```
 gamas_bot/booklet/
   __init__.py          the public surface (lazily resolved, no import cycle)
+  completeness.py      range / semantic / detail coverage (pure, §3.2)
   coverage.py          the source-coverage invariant (pure)
   limits.py            the limit taxonomy
   models.py            the booklet data model (canonical; notes.py re-exports)
@@ -533,12 +588,14 @@ python -m pytest tests/test_booklet_coverage_invariant.py \
 | The Global Outline and the Coverage Map | `TestOutlineCoverageMap` |
 | The Global Outline is the authoritative generation plan | `tests/test_outline_authoritative.py` |
 | Content-loss prevention across the pipeline | `tests/test_content_loss_prevention.py` |
+| No summarisation: prompt contract, writer obligations, controlled units | `tests/test_booklet_comprehensiveness.py` |
 | source → outline → units → sections covers the source | `TestEndToEndCoverage` |
 | 10k / 30k / 65k / 100k / 200k+ transcripts | `TestLargeTranscript` |
 | Empty and failed sections | `TestEmptyAndFailedSections` |
 | The repair loop | `TestRepair` |
 | Final verification fails explicitly | `TestFinalVerification` |
 | The limit taxonomy | `TestLimitTaxonomy` |
+| Three independent completeness dimensions (§3.2) | `tests/test_booklet_completeness.py` |
 | DOCX / PDF / HTML rendering | `tests/test_booklet_pipeline_rendering.py` |
 | The compatibility contract | `tests/test_booklet_compat_api.py` |
 

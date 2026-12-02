@@ -22,6 +22,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from .completeness import BookletCompleteness, assess_booklet_completeness
 from .coverage import CoverageSummary, build_coverage, notes_ranges
 from .repair import REPAIRABLE_ISSUE_CODES
 
@@ -55,6 +56,9 @@ class VerificationAnswer:
     coverage: CoverageSummary
     #: Underlying verification report, when one was produced.
     report: "VerificationReport | None" = None
+    #: Semantic and detail coverage, measured separately from the range
+    #: invariant above. ``None`` only when the caller asked to skip it.
+    completeness: BookletCompleteness | None = None
     #: Free-text verdict for telemetry / logging.
     summary: str = ""
 
@@ -73,6 +77,7 @@ class VerificationAnswer:
                 "missing_length": self.coverage.missing_length,
                 "complete": self.coverage.complete,
             },
+            "completeness": self.completeness.as_dict() if self.completeness is not None else None,
             "summary": self.summary,
         }
 
@@ -85,6 +90,7 @@ def diagnose(
     strict: bool = True,
     source_text: str | None = None,
     report: "VerificationReport | None" = None,
+    measure_completeness: bool = True,
 ) -> VerificationAnswer:
     """Answer the seven verification questions for ``notes``.
 
@@ -92,6 +98,13 @@ def diagnose(
     reused; otherwise :func:`gamas_bot.booklet_verification.verify_booklet` is
     invoked. ``source_text`` lets the source-coverage question be answered
     against the canonical source rather than the normalized document text.
+
+    Q1/Q3/Q4 answer only the *range* half of completeness (was every range
+    processed and does every section cite the range it was assigned).
+    ``measure_completeness`` additionally fills
+    :attr:`VerificationAnswer.completeness` with the independent semantic and
+    detail verdicts; set it to ``False`` only when the caller already measured
+    them and does not want to pay for the second pass.
     """
     from gamas_bot.booklet_verification import verify_booklet
 
@@ -145,6 +158,17 @@ def diagnose(
 
     passed = bool(report.passed) and questions1
 
+    # Semantic and detail coverage are measured independently of the range
+    # invariant and of each other. They are reported, not folded into
+    # ``passed``: this contract keeps the existing delivery decision and adds
+    # the missing content-level verdict beside it, so high range coverage is
+    # never mistaken for a complete booklet.
+    completeness = (
+        assess_booklet_completeness(notes, document, plan, source_text=text)
+        if measure_completeness
+        else None
+    )
+
     summary = (
         "PASS" if passed else "FAIL"
     ) + (
@@ -152,6 +176,13 @@ def diagnose(
         f" missing={coverage.missing_length}"
         f" failed_sections={len(failed)} repaired_sections={len(repaired)}"
     )
+    if completeness is not None:
+        summary += (
+            f" semantic={'complete' if completeness.semantic.complete else 'incomplete'}"
+            f" missing_topics={len(completeness.semantic.defects)}"
+            f" detail={'complete' if completeness.detail.complete else 'incomplete'}"
+            f" missing_details={len(completeness.detail.defects)}"
+        )
 
     return VerificationAnswer(
         source_processed=questions1,
@@ -163,5 +194,6 @@ def diagnose(
         passed=passed,
         coverage=coverage,
         report=report,
+        completeness=completeness,
         summary=summary,
     )

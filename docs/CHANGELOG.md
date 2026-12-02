@@ -4,6 +4,39 @@ Short, operator-relevant history. Detailed patches remain in Git history.
 
 ## Unreleased
 
+**Booklet generation preserves educational content instead of summarising it.**
+Several instructions asked the model to be brief about the *content*: a "concise
+scientific explanation", a "short section" for a missing unit, "short"
+definitions/formulas/review questions, and the clause `summary را در یک یا دو جمله
+نگه دارید`, which capped the whole section because nothing distinguished the
+`summary` field from the section body. The static agent contract now states an
+explicit completeness contract (only verbatim repetition and content-free filler may
+be removed; no fixed source-to-output ratio exists; a long section is split into
+continuous sub-sections, never shortened), the brief is scoped to `summary` alone,
+and the section-writer, coverage-fill, editorial, repair and Global Outline prompts
+carry the same rule. The writer request's `must_preserve` now also carries the
+plan's `required_dimensions`, so a dimension the source evidences is an obligation
+rather than a hint, and the Global Outline must describe each topic's expected
+content instead of a generic placeholder. Generation units, provider routing and
+output budgets are unchanged; `tests/test_booklet_comprehensiveness.py` pins the
+contract, the metadata and the controlled splitting on short and long sources.
+
+**Booklet completeness is measured in three independent dimensions.**
+`gamas_bot/booklet/completeness.py` adds `assess_booklet_completeness()`, which reports
+(1) range coverage — the existing `build_coverage` invariant *plus* a provenance
+path from every processed source block to a content-bearing section, (2)
+semantic coverage — per planned topic: the topic exists, its planned concepts
+and required dimensions are represented, its prerequisites precede it, and (3)
+detail coverage — per planned topic: planned values/dates/units, critical terms,
+extracted source facts (definitions, formulas) and the plan's global
+terminology. Every omission is listed with its dimension, topic, section and
+source blocks; there is no combined score, and `passed` is the conjunction of
+the three, so complete range coverage can no longer read as a complete booklet.
+The measurement is deterministic (reusing the evidence layer and the plan's own
+detectors; no provider call) and is reported beside the existing answers:
+`VerificationAnswer.completeness`, `PipelineTrace.completeness` and the
+`diagnose(..., measure_completeness=False)` opt-out. No existing gate is relaxed.
+
 **Global outline.** `NOTE_LLM_PLANNER` now defaults to true: an outline is
 requested before section writing, with full source ranges and validated ordered
 unit references. Overflow splits the affected input; local outlines are merged

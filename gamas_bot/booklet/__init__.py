@@ -40,6 +40,15 @@ from __future__ import annotations
 
 from typing import Any
 
+from .completeness import (
+    BookletCompleteness,
+    DetailCoverage,
+    RangeCoverage,
+    SectionCompleteness,
+    SemanticCoverage,
+    assess_booklet_completeness,
+    section_completeness,
+)
 from .coverage import (
     CoverageSummary,
     SourceCoverageError,
@@ -67,9 +76,11 @@ from .outline import (
 )
 
 __all__ = [
+    "BookletCompleteness",
     "CoverageMap",
     "CoverageSummary",
     "DEFAULT_REPAIR_ROUNDS",
+    "DetailCoverage",
     "LIMIT_CLASSES",
     "Limit",
     "MAX_REPAIR_ROUNDS",
@@ -77,10 +88,14 @@ __all__ = [
     "OutlinePlan",
     "PipelineStage",
     "PipelineTrace",
+    "RangeCoverage",
+    "SectionCompleteness",
+    "SemanticCoverage",
     "SourceCoverageError",
     "SourceRange",
     "VerificationAnswer",
     "all_limits",
+    "assess_booklet_completeness",
     "assert_full_coverage",
     "build_coverage",
     "build_coverage_map",
@@ -96,7 +111,9 @@ __all__ = [
     "plan_from_metadata",
     "ranges_from_sections",
     "require_full_coverage",
+    "section_completeness",
 ]
+
 
 #: Lazily resolved names: module -> attribute.
 _LAZY: dict[str, tuple[str, str]] = {
