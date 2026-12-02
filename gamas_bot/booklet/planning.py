@@ -124,9 +124,21 @@ def _boundaries(document: NormalizedDocument, blocks: tuple[SourceBlock, ...]) -
             title, level, anchored = unit.locator if physical and unit.locator else "", None, False
         candidates.append((" ".join(title.split())[:_TITLE_CHARS], level, anchored, physical))
     has_outline = sum(anchored for _, _, anchored, _ in candidates) >= 2
+    # A long, wholly unheaded transcript-like source has no structural outline
+    # to preserve. Its cleaned paragraphs/turns are the only educational
+    # boundaries, so collapsing them into SOFT_TOPIC_CHARS-sized ranges silently
+    # turns many paragraphs into one section (the reported 18-page -> 6-page
+    # regression). Keep small inputs and every document with an explicit
+    # heading/marker on the established hierarchy; generation request efficiency
+    # is handled later by packing, never by erasing plan topics.
+    fine_grained_unheaded = (
+        not has_outline
+        and not any(anchored for _, _, anchored, _ in candidates)
+        and len(blocks) >= 4 and len(document.text) >= SOFT_TOPIC_CHARS
+    )
     starts: list[tuple[int, str, int | None, bool]] = []
     for index, (title, level, anchored, physical) in enumerate(candidates):
-        if (not index or anchored or physical
+        if (not index or anchored or physical or fine_grained_unheaded
                 or ((not has_outline or not starts[-1][3])
                     and blocks[index].start_offset - blocks[starts[-1][0]].start_offset >= SOFT_TOPIC_CHARS)):
             starts.append((index, title or _opening(blocks[index].text), level, anchored))
