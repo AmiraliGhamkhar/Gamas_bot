@@ -295,8 +295,7 @@ class AudioOnlyPresentationTests(unittest.IsolatedAsyncioTestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
         self.settings = make_settings(
-            db_path=self.root / "presentations.sqlite3", temp_dir=self.root / "tmp",
-            note_api_key="", note_api_base_url="", note_providers=(),
+            db_path=self.root / "presentations.sqlite3", temp_dir=self.root / "tmp", note_providers=(),
         )
         self.settings.temp_dir.mkdir(parents=True, exist_ok=True)
         self.db = Database(self.settings.db_path)

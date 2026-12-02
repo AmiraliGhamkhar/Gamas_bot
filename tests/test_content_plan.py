@@ -4,19 +4,13 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import replace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 import pytest
 
 from gamas_bot.config import from_env
 from gamas_bot.document_model import ContentPlan, NormalizedDocument, plan_from_document
 from gamas_bot.llm import LLMResponseError, _parse_json_object
-from gamas_bot.note_planning import (
-    LLM_PLANNER_MAX_WINDOWS,
-    LLM_PLANNER_MIN_CHARS,
-    LLM_PLANNER_WINDOW_CHARS,
-    maybe_refine_plan,
-)
 from gamas_bot.notes import build_context, build_source_digest, structure_document
 from tests.support import make_settings, sample_notes_json
 from tests.test_notes import FakeSession
@@ -95,7 +89,7 @@ def _very_large_source() -> NormalizedDocument:
 
 def test_long_weak_plan_preserves_the_last_range_and_all_source_blocks():
     source = _very_large_source()
-    assert len(source.text) >= LLM_PLANNER_MIN_CHARS
+    assert len(source.text) >= 250_000
     plan = plan_from_document(source)
     ranges = [item for topic in plan.topics for item in topic.source_ranges]
     assert len(plan.topics) > 1
@@ -118,16 +112,30 @@ def test_context_projects_the_full_plan_without_mutating_or_truncating_it():
     assert plan.topics[-1].title == "Topic 249 of the illustration"
 
 
-def test_live_chunk_map_uses_the_plan_without_adding_provider_requests():
+def test_live_chunk_map_uses_the_canonical_plan_and_counts_one_outline_request():
     body = "Repeated synthetic evidence describes a sample. " * 36
     source = NormalizedDocument.from_source_text(f"# Optical sensors\n{body}\n\n# Mirrors\n{body}")
     session = FakeSession([sample_notes_json()] * 30)
     settings = make_settings(note_chunk_chars=700, note_compile=False, note_concurrency=1, avalai_api_key="avalai-test-key")
-    notes = asyncio.run(structure_document(source, settings, session))
+    outline_calls = []
+
+    async def outline_provider(_session, _settings, *, user, **_kwargs):
+        data = json.loads(user)
+        ids = [unit["id"] for unit in data["source_units"]]
+        outline_calls.append(ids)
+        return {"title": "Sensors", "chapters": [{"id": "c1", "title": "Sensors", "topics": [
+            {"id": f"t{i}", "title": f"Topic {i}", "description": f"Source content {i}",
+             "source_unit_ids": [ref], "required_dimensions": [], "key_terms": [],
+             "important_numbers": [], "dependencies": []}
+            for i, ref in enumerate(ids)
+        ]}]}
+
+    with patch("gamas_bot.booklet.outline.complete_json", side_effect=outline_provider):
+        notes = asyncio.run(structure_document(source, settings, session))
+    assert len(outline_calls) == 1
     assert 2 < len(session.calls) == len(notes.input_ranges)
     second = session.calls[1]["json"]["messages"]
-    assert "موضوع همین بخش: Optical sensors" in second[1]["content"]
-    assert dict(plan_from_document(source).metadata)["refined_windows"] == "0"
+    assert "موضوع همین بخش: Topic 0" in second[1]["content"]
 
 
 @pytest.mark.parametrize("defect", ["duplicate_id", "unknown_block", "unknown_parent", "cycle", "range_gap",
@@ -172,74 +180,11 @@ def test_canonical_json_requires_explicit_fields_even_empty_arrays(missing):
         ContentPlan.from_payload(payload)
 
 
-def test_planner_setting_defaults_on_and_parses_opt_out(monkeypatch):
-    monkeypatch.delenv("NOTE_LLM_PLANNER", raising=False)
-    assert from_env(env_file="/nonexistent").note_llm_planner is True
-    monkeypatch.setenv("NOTE_LLM_PLANNER", "false")
-    assert from_env(env_file="/nonexistent").note_llm_planner is False
-
-
-@pytest.mark.parametrize("scenario", ["default_off", "small", "medium", "large_usable", "oversized_block"])
-def test_optional_planner_never_calls_provider_outside_all_gates(scenario):
-    if scenario == "default_off":
-        source = _very_large_source()
-    elif scenario == "large_usable":
-        body = "Image sensors convert light into electrical signals. " * 5000
-        source = NormalizedDocument.from_source_text(f"# Optics\n{body}\n\n## Sensors\n{body}")
-    elif scenario == "oversized_block":
-        source = NormalizedDocument.from_source_text("Image sensors convert light into electrical signals. " * 5000)
-    else:
-        text = "Image sensors convert light into electrical signals. " * (30 if scenario == "small" else 2000)
-        source = NormalizedDocument.from_source_text(text + "\n\nOther examples discuss lenses.")
-    settings = make_settings() if scenario == "default_off" else make_settings(note_llm_planner=True)
-    plan = plan_from_document(source)
-    with patch("gamas_bot.llm.complete_json", new_callable=AsyncMock) as provider:
-        assert asyncio.run(maybe_refine_plan(plan, source, settings, FakeSession([]))) is plan
-        provider.assert_not_awaited()
-
-
-def test_optional_planning_is_local_bounded_and_only_accepts_grounded_partitions():
-    source = _very_large_source()
-    plan = plan_from_document(source)
-    seen_windows = []
-
-    async def answer(*args, **request):
-        assert request["task"] == "BOOKLET_PLAN"
-        assert request["strict_json"] is True
-        assert len(request["user"]) <= LLM_PLANNER_WINDOW_CHARS
-        blocks = json.loads(request["user"])["blocks"]
-        assert blocks not in seen_windows
-        seen_windows.append(blocks)
-        if len(seen_windows) == 1:
-            return {"topics": [
-                {"title": "sensor readings", "start_block": 1, "end_block": 1},
-                {"title": "physical scale", "start_block": 2, "end_block": len(blocks)},
-            ]}
-        if len(seen_windows) == 2:
-            return {"topics": [{"title": "Unrelated cosmic recipe", "start_block": 1, "end_block": len(blocks)}]}
-        raise LLMResponseError("synthetic invalid JSON response")
-
-    with patch("gamas_bot.llm.complete_json", side_effect=answer) as provider:
-        result = asyncio.run(maybe_refine_plan(plan, source, make_settings(note_llm_planner=True), FakeSession([])))
-    assert provider.await_count == LLM_PLANNER_MAX_WINDOWS
-    assert result.planner == "llm"
-    assert dict(result.metadata)["refined_windows"] == "1"
-    assert result.coverage_requirements == plan.coverage_requirements
-    assert [topic.title for topic in result.topics[:3]] == ["sensor readings", "physical scale", plan.topics[1].title]
-    assert len(result.topics) == len(plan.topics) + 1
-    assert ContentPlan.from_json(result.to_json()).validate(source) == result
-
-
-def test_invalid_local_hierarchy_and_block_ranges_retain_the_deterministic_plan():
-    source = _very_large_source()
-    plan = plan_from_document(source)
-    answers = [
-        {"topics": [{"title": "Calibration", "start_block": 1, "end_block": 1, "parent_id": "self"}]},
-        {"topics": [{"title": "Calibration", "start_block": 1, "end_block": 1}]},
-        {"topics": [{"title": "Calibration", "start_block": 1, "end_block": 999}]},
-    ]
-    with patch("gamas_bot.llm.complete_json", side_effect=answers):
-        assert asyncio.run(maybe_refine_plan(plan, source, make_settings(note_llm_planner=True), FakeSession([]))) is plan
+@pytest.mark.parametrize("legacy_value", ["true", "false"])
+def test_legacy_planner_environment_variable_no_longer_selects_a_workflow(monkeypatch, legacy_value):
+    monkeypatch.setenv("NOTE_LLM_PLANNER", legacy_value)
+    settings = from_env(env_file="/nonexistent")
+    assert not hasattr(settings, "note_llm_planner")
 
 
 @pytest.mark.parametrize("raw", [

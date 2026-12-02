@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import unittest
+from unittest import mock
 
+from gamas_bot import notes as n
 from gamas_bot.doc_extract import DocSection, chunk_sections
+from gamas_bot.document_model import NormalizedDocument, plan_from_document
 from gamas_bot.office_notes import (
     MAX_SOURCE_LOCATORS_PER_SECTION,
     basic_source_booklet,
@@ -30,11 +33,12 @@ class OfficeNoteSourceFidelityTests(unittest.IsolatedAsyncioTestCase):
             "[صفحهٔ ۲]",
             "\n".join(paragraph for section in booklet.sections for paragraph in section.paragraphs),
         )
+        self.assertEqual(booklet.quality_state, "RECOVERED")
 
         compact, used_fallback = await generate_compact_notes(
             chunks,
             title="منبع",
-            settings=make_settings(note_api_key=""),
+            settings=make_settings(),
             session=None,
         )
         self.assertTrue(used_fallback)
@@ -68,7 +72,7 @@ class OfficeNoteProgressTests(unittest.IsolatedAsyncioTestCase):
         return office_source_chunks(text, max_chars=1024)
 
     async def test_full_booklet_reports_validation_and_editorial_stages(self):
-        settings = make_settings(note_api_key="", note_strict_grounding=True)
+        settings = make_settings( note_strict_grounding=True)
         stages: list[str] = []
         incompletes: list[str] = []
 
@@ -88,6 +92,7 @@ class OfficeNoteProgressTests(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertTrue(fallback)
+        self.assertEqual(notes.quality_state, "RECOVERED")
         self.assertTrue(notes.sections)
         # Same contract as the voice flow: the deterministic booklet passes
         # the evidence gate («validating») and the editor-assembled fallback
@@ -96,8 +101,39 @@ class OfficeNoteProgressTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stages, ["validating", "compiling"])
         self.assertEqual(incompletes, [])
 
+    async def test_partial_provider_failure_keeps_completed_sections_and_full_source_fallback(self):
+        source = "# First\nSource passage one.\n\n# Second\nSource passage two."
+        chunks = self._chunks(source)
+        document = NormalizedDocument.from_source_text(source)
+        topic = plan_from_document(document).topics[0]
+        span = topic.source_ranges[0]
+        completed = n.StructuredNotes(
+            title="Generated", input_ranges=(span,),
+            sections=(n.NoteSection("First", paragraphs=("Completed model explanation.",),
+                                    topic_id=topic.id, source_block_ids=topic.unit_ids),),
+        )
+        checkpoint = n.SectionCheckpoint()
+        checkpoint.completed[(topic.id, span.start_offset, span.end_offset)] = completed
+        failure = n.FailedSection(topic.id, span, "LLMError")
+        error = n.SectionGenerationError((failure,), checkpoint)
+        settings = make_settings(avalai_api_key="fake", note_compile=False)
+
+        with mock.patch("gamas_bot.office_notes.structure_document", side_effect=error):
+            notes, used_fallback = await generate_full_booklet(
+                chunks, title="Lesson", settings=settings, session=object(),
+            )
+
+        self.assertTrue(used_fallback)
+        self.assertEqual(notes.quality_state, "RECOVERED")
+        body = "\n".join(paragraph for section in notes.sections for paragraph in section.paragraphs)
+        self.assertIn("Completed model explanation.", body)
+        self.assertIn("Source passage one.", body)
+        self.assertIn("Source passage two.", body)
+        self.assertEqual(notes.input_ranges, ())
+        self.assertEqual(notes.failed_sections, (failure,))
+
     async def test_full_booklet_survives_a_failing_stage_callback(self):
-        settings = make_settings(note_api_key="")
+        settings = make_settings()
 
         async def broken(_name: str) -> None:
             raise RuntimeError("telegram edit failed")
@@ -112,7 +148,7 @@ class OfficeNoteProgressTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(notes.sections)
 
     async def test_compact_notes_report_chunk_progress_and_validation(self):
-        settings = make_settings(note_api_key="")
+        settings = make_settings()
         progress: list[tuple[int, int]] = []
         stages: list[str] = []
         chunks = office_source_chunks(
@@ -137,7 +173,7 @@ class OfficeNoteProgressTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(notes.sections), len(chunks))
 
     async def test_compact_notes_without_callbacks_still_build(self):
-        settings = make_settings(note_api_key="")
+        settings = make_settings()
         notes, fallback = await generate_compact_notes(
             self._chunks(), title="مرور", settings=settings, session=None
         )

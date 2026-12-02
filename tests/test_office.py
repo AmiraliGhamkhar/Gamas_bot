@@ -865,8 +865,7 @@ class ModelValidationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(table)
 
     async def test_without_a_provider_the_planner_is_skipped(self):
-        settings = make_settings(
-            note_api_key="", note_api_base_url="", openrouter_api_key=""
+        settings = make_settings( openrouter_api_key=""
         )
         session = _FakeLLMSession({})
         self.assertIsNone(await plan_deck(SAMPLE, settings=settings, session=session))

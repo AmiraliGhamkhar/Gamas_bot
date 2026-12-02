@@ -32,7 +32,6 @@ class PaymentWorkflowTests(unittest.IsolatedAsyncioTestCase):
             db_path=root / "bot.db",
             temp_dir=root / "tmp",
             receipt_dir=root / "receipts",
-            note_api_key="",
         )
         self.db = Database(self.settings.db_path)
         await self.db.connect()

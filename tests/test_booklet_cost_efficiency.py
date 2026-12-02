@@ -29,7 +29,7 @@ from tests.test_notes import FakeSession, _FakeResponse
 
 def _settings(tmp_path: Path, **overrides):
     params = {"db_path": tmp_path / "cost.sqlite", "avalai_api_key": "fake-key",
-              "note_ttfb_timeout": 0, "note_compile": False}
+              "note_providers": (), "note_ttfb_timeout": 0, "note_compile": False}
     params.update(overrides)
     return make_settings(**params)
 

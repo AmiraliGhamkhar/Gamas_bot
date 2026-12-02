@@ -1,8 +1,8 @@
 # Gamas booklet design system
 
 Media-submission artifacts are stored before the results screen offers them
-for download; see [Features](FEATURES.md#booklets-word-and-pdf) for delivery
-and eligibility, including the optional HTML review sheet.
+for download; see [Features](FEATURES.md) for the current delivery options,
+including the optional HTML review sheet.
 
 > **This page documents the *visual* system only.** The generation workflow —
 > the stages, the source-coverage invariant, the limit taxonomy, the repair

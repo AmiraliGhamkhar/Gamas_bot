@@ -261,6 +261,46 @@ def record_wire(stage: str, attempts: int) -> None:
 
 
 @_failure_safe
+def record_lineage_event(
+    events: list[dict[str, Any]],
+    *,
+    stage: str,
+    event: str,
+    status: str,
+    unit_id: str = "",
+    request_id: str = "",
+    topic_ids: tuple[str, ...] | list[str] = (),
+    source_range: tuple[int, int] | list[int] | None = None,
+    source_block_ids: tuple[str, ...] | list[str] = (),
+    section_ids: tuple[str, ...] | list[str] = (),
+    reason: str = "",
+) -> dict[str, Any] | None:
+    """Append/log a safe lineage event containing identifiers, never content."""
+    row: dict[str, Any] = {
+        "sequence": len(events) + 1,
+        "stage": str(stage),
+        "event": str(event),
+        "status": str(status),
+        "unit_id": str(unit_id),
+        "request_id": str(request_id),
+        "topic_ids": [str(item) for item in topic_ids],
+        "source_range": list(source_range) if source_range is not None else None,
+        "source_block_ids": [str(item) for item in source_block_ids],
+        "section_ids": [str(item) for item in section_ids],
+        "reason": str(reason)[:80],
+    }
+    events.append(row)
+    logger.info(
+        "booklet lineage stage=%s event=%s status=%s request_id=%s unit_id=%s topics=%s range=%s blocks=%s sections=%s reason=%s",
+        row["stage"], row["event"], row["status"], row["request_id"] or "-",
+        row["unit_id"] or "-", ",".join(row["topic_ids"]) or "-",
+        row["source_range"] or "-", ",".join(row["source_block_ids"]) or "-",
+        ",".join(row["section_ids"]) or "-", row["reason"] or "-",
+    )
+    return row
+
+
+@_failure_safe
 def record_provider_tokens(input_tokens: int | None, output_tokens: int | None) -> None:
     telemetry = current_telemetry()
     if telemetry is not None:

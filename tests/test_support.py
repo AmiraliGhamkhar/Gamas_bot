@@ -245,7 +245,7 @@ class SupportBotTests(unittest.IsolatedAsyncioTestCase):
         self._tmp = tempfile.TemporaryDirectory()
         root = Path(self._tmp.name)
         self.settings = make_settings(
-            db_path=root / "bot.db", temp_dir=root / "tmp", note_api_key="",
+            db_path=root / "bot.db", temp_dir=root / "tmp",
         )
         self.db = Database(self.settings.db_path)
         await self.db.connect()

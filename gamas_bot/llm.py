@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import json
 import logging
 import math
@@ -250,10 +250,12 @@ class LLMTransientError(LLMError):
         *,
         retry_after_seconds: float | None = None,
         rate_limited: bool = False,
+        may_have_completed: bool = False,
     ):
         super().__init__(message)
         self.retry_after_seconds = retry_after_seconds
         self.rate_limited = rate_limited
+        self.may_have_completed = may_have_completed
 
 
 class LLMAuthError(LLMError):
@@ -747,6 +749,7 @@ def _error_from_payload(
             f"{label} موقتاً در دسترس نیست (HTTP {status}){suffix}",
             retry_after_seconds=_retry_after_seconds(headers, payload),
             rate_limited=is_rl,
+            may_have_completed=(status in (408, 499) or status >= 500 or (not is_rl and bool(marker_set & TRANSIENT_ERROR_CODES))),
         )
     return LLMRequestError(f"{label} درخواست را رد کرد (HTTP {status}){suffix}")
 
@@ -859,7 +862,8 @@ def _raise_if_in_body_error(
         if finish_reason == "error" or native_reason == "error":
             raise LLMTransientError(
                 f"{label} تولید پاسخ را به دلیل خطای بالادستی ناتمام گذاشت "
-                "(finish_reason=error)."
+                "(finish_reason=error).",
+                may_have_completed=True,
             )
 
 
@@ -1376,43 +1380,173 @@ def _capacity_parts(payload: dict) -> tuple[dict, dict]:
     return metadata, response_format
 
 
+@dataclass(frozen=True, slots=True)
+class ChunkBudget:
+    """One auditable, provider-aware request budget for booklet content.
+
+    Token accounting follows the actual provider dialect: model context,
+    system prompt, request framing/metadata, schema, reserved output, and the
+    configured safety margin are recorded independently. Character ceilings
+    are derived from the remaining input tokens and then lowered only by the
+    explicit operator chunk/packing ceilings.
+    """
+
+    task: str
+    provider: str
+    capability_source: str
+    context_tokens: int
+    system_tokens: int
+    request_metadata_tokens: int
+    schema_tokens: int
+    reserved_output_tokens: int
+    safety_margin_tokens: int
+    input_tokens: int
+    chars_per_token: float
+    configured_char_ceiling: int
+    configured_pack_target: int
+    provider_budgets: tuple[tuple[str, int], ...] = ()
+
+    @property
+    def provider_char_ceiling(self) -> int:
+        return max(0, int(self.input_tokens * self.chars_per_token))
+
+    @property
+    def chunk_char_ceiling(self) -> int:
+        if self.configured_char_ceiling > 0:
+            return min(self.configured_char_ceiling, self.provider_char_ceiling)
+        return self.provider_char_ceiling
+
+    @property
+    def pack_target_chars(self) -> int:
+        if self.configured_pack_target <= 0:
+            return 0
+        return min(self.configured_pack_target, self.chunk_char_ceiling)
+
+    def fits_user_message(self, user: str) -> bool:
+        """Check a fully rendered user message against the residual input budget.
+
+        Callers building complete messages should create the budget with empty
+        ``user_metadata``; the complete message is then counted exactly once.
+        """
+        return self.input_tokens > 0 and estimate_tokens(
+            user, chars_per_token=self.chars_per_token,
+        ) <= self.input_tokens
+
+    def diagnostics(self) -> dict[str, Any]:
+        """Content-free fields suitable for structured operational logging."""
+        return {
+            "task": self.task,
+            "provider": self.provider or "configured-local",
+            "capability_source": self.capability_source,
+            "context_tokens": self.context_tokens,
+            "system_tokens": self.system_tokens,
+            "request_metadata_tokens": self.request_metadata_tokens,
+            "schema_tokens": self.schema_tokens,
+            "reserved_output_tokens": self.reserved_output_tokens,
+            "safety_margin_tokens": self.safety_margin_tokens,
+            "input_tokens": self.input_tokens,
+            "chunk_char_ceiling": self.chunk_char_ceiling,
+            "pack_target_chars": self.pack_target_chars,
+            "provider_budgets": dict(self.provider_budgets),
+        }
+
+
+def _chunk_budget_for_payload(
+    settings: Settings, capacity: ModelCapacity, system: str, user_metadata: str,
+    payload: dict, *, output_tokens: int, task: str, provider_budgets: tuple[tuple[str, int], ...] = (),
+) -> ChunkBudget:
+    metadata, schema = _capacity_parts(payload)
+    capacity = replace(capacity, context_window=min(capacity.context_window, settings.note_context_tokens))
+    ratio = settings.llm_token_estimation_chars_per_token
+    system_tokens = estimate_tokens(system, chars_per_token=ratio) if system else 0
+    request_tokens = estimate_tokens(
+        user_metadata + json.dumps(metadata, ensure_ascii=False), chars_per_token=ratio,
+    )
+    schema_tokens = estimate_tokens(json.dumps(schema, ensure_ascii=False), chars_per_token=ratio) if schema else 0
+    input_tokens = capacity.available_input_tokens(
+        system_prompt_tokens=system_tokens,
+        request_metadata_tokens=request_tokens,
+        schema_tokens=schema_tokens,
+        reserved_output_tokens=output_tokens,
+    )
+    char_ceiling = settings.note_chunk_chars if task == "BOOKLET_GENERATION" else 0
+    pack_target = settings.note_pack_target_chars if task == "BOOKLET_GENERATION" else 0
+    return ChunkBudget(
+        task=task, provider=capacity.provider, capability_source=capacity.capability_source,
+        context_tokens=capacity.context_window, system_tokens=system_tokens,
+        request_metadata_tokens=request_tokens, schema_tokens=schema_tokens,
+        reserved_output_tokens=output_tokens, safety_margin_tokens=capacity.safety_margin,
+        input_tokens=input_tokens, chars_per_token=ratio,
+        configured_char_ceiling=char_ceiling, configured_pack_target=pack_target,
+        provider_budgets=provider_budgets,
+    )
+
+
+def build_chunk_budget(
+    settings: Settings, *, system: str, user_metadata: str, schema: dict | None, task: str,
+    char_ceiling: int | None = None, pack_target: int | None = None,
+) -> ChunkBudget:
+    """Build the authoritative input/output budget across configured routes.
+
+    The tightest configured failover route wins, including a non-positive
+    capacity; an unusable fallback is never ignored in favor of a larger
+    primary window because the router could still send to that fallback.
+    """
+    output = task_output_tokens(settings, task)
+    candidates: list[ChunkBudget] = []
+    for route in note_routes(settings):
+        capacity = model_capacity(route, settings)
+        _, _, wire = _build_request_for(
+            route, replace(settings, note_max_output_tokens=output), system, "", schema=schema,
+        )
+        candidates.append(_chunk_budget_for_payload(
+            settings, capacity, system, user_metadata, wire,
+            output_tokens=request_payload_output_tokens(wire) or output, task=task,
+        ))
+    if candidates:
+        tightest = min(candidates, key=lambda candidate: candidate.input_tokens)
+        budgets = tuple((candidate.provider, candidate.input_tokens) for candidate in candidates)
+        budget = replace(tightest, provider_budgets=budgets)
+    else:
+        # No transport is attempted without credentials. Use explicit operating
+        # limits, not an invented provider profile, for deterministic source-only
+        # fitting and offline tests.
+        local = ModelCapacity(
+            "", "", settings.note_context_tokens, output,
+            settings.note_capacity_safety_tokens, "config:booklet operating limits",
+        )
+        budget = _chunk_budget_for_payload(
+            settings, local, system, user_metadata,
+            {"response_format": {"type": "json_schema", "schema": schema}} if schema else {},
+            output_tokens=output, task=task,
+        )
+    if char_ceiling is not None or pack_target is not None:
+        budget = replace(
+            budget,
+            configured_char_ceiling=(budget.configured_char_ceiling if char_ceiling is None else max(0, char_ceiling)),
+            configured_pack_target=(budget.configured_pack_target if pack_target is None else max(0, pack_target)),
+        )
+    return budget
+
+
 def _estimated_budget(
     settings: Settings, capacity: ModelCapacity, system: str, user_metadata: str,
     payload: dict, *, output_tokens: int,
 ) -> int:
-    metadata, schema = _capacity_parts(payload)
-    capacity = replace(capacity, context_window=min(capacity.context_window, settings.note_context_tokens))
-    ratio = settings.llm_token_estimation_chars_per_token
-    return capacity.available_input_tokens(
-        system_prompt_tokens=estimate_tokens(system, chars_per_token=ratio) if system else 0,
-        request_metadata_tokens=estimate_tokens(user_metadata + json.dumps(metadata, ensure_ascii=False), chars_per_token=ratio),
-        schema_tokens=estimate_tokens(json.dumps(schema, ensure_ascii=False), chars_per_token=ratio) if schema else 0,
-        reserved_output_tokens=output_tokens,
-    )
+    """Compatibility adapter to the shared ``ChunkBudget`` calculation."""
+    return _chunk_budget_for_payload(
+        settings, capacity, system, user_metadata, payload,
+        output_tokens=output_tokens, task="LLM_REQUEST",
+    ).input_tokens
 
 
 def booklet_input_budget(
     settings: Settings, *, system: str, user_metadata: str, schema: dict | None, task: str,
 ) -> int:
-    """Estimated source-token allowance shared by viable configured failovers."""
-    output = task_output_tokens(settings, task)
-    candidates: list[int] = []
-    for route in note_routes(settings):
-        capacity = model_capacity(route, settings)
-        _, _, wire = _build_request_for(route, replace(settings, note_max_output_tokens=output), system, "", schema=schema)
-        candidates.append(_estimated_budget(
-            settings, capacity, system, user_metadata, wire,
-            output_tokens=request_payload_output_tokens(wire) or output,
-        ))
-    if not candidates:
-        # No transport is attempted without credentials. Size the source-only
-        # path with configured operating limits, not a made-up provider model.
-        local = ModelCapacity("", "", settings.note_context_tokens, output,
-                              settings.note_capacity_safety_tokens, "config:booklet operating limits")
-        return _estimated_budget(settings, local, system, user_metadata, {"response_format": {
-            "type": "json_schema", "schema": schema,
-        }} if schema else {}, output_tokens=output)
-    return min((budget for budget in candidates if budget > 0), default=0)
+    """Compatibility adapter returning the shared budget's remaining input tokens."""
+    return build_chunk_budget(
+        settings, system=system, user_metadata=user_metadata, schema=schema, task=task,
+    ).input_tokens
 
 
 def _record_model_request(
@@ -1486,7 +1620,7 @@ def _build_request(
         routes = note_routes(settings)
         if not routes:
             raise LLMAuthError(
-                "هیچ سرویس تولید جزوه‌ای پیکربندی نشده است (NOTE_PROVIDERS / NOTE_API_KEY / "
+                "هیچ سرویس تولید جزوه‌ای پیکربندی نشده است (NOTE_PROVIDERS / "
                 "GEMINI_API_KEY / AVALAI_API_KEY / OPENROUTER_API_KEY)."
             )
         route = routes[0]
@@ -1947,61 +2081,6 @@ class _TTFBTimeoutError(LLMTransientError):
     """First streaming bytes did not arrive inside NOTE_TTFB_TIMEOUT_SECONDS."""
 
 
-class _PrimaryEarlyFailure(Exception):
-    def __init__(self, exc: LLMError):
-        self.exc = exc
-
-
-class _HedgedFailures(Exception):
-    def __init__(self, first: LLMError, second: LLMError):
-        self.first = first
-        self.second = second
-
-
-async def _hedge_two(first_factory, second_factory, hedge_after: float):
-    """Race two route attempts and always cancel/join unfinished siblings."""
-    first_task = asyncio.ensure_future(first_factory())
-    tasks = {first_task}
-    second_task = None
-    try:
-        done, _pending = await asyncio.wait({first_task}, timeout=hedge_after)
-        if first_task in done:
-            try:
-                return first_task.result()
-            except LLMError as exc:
-                raise _PrimaryEarlyFailure(exc) from exc
-
-        second_task = asyncio.ensure_future(second_factory())
-        tasks.add(second_task)
-        pending = {first_task, second_task}
-        errors: dict[asyncio.Task, LLMError] = {}
-        while pending:
-            done, pending = await asyncio.wait(
-                pending, return_when=asyncio.FIRST_COMPLETED
-            )
-            for task in done:
-                try:
-                    result = task.result()
-                except asyncio.CancelledError:
-                    # The task was cancelled from outside: treat it as a failure
-                    # of this attempt rather than crashing the race.
-                    errors[task] = LLMError("درخواست لغو شد.")
-                    continue
-                except LLMError as exc:
-                    errors[task] = exc
-                    continue
-                # Returning from the try still runs the finally block below,
-                # which cancels and joins the loser before releasing this call.
-                return result
-        raise _HedgedFailures(errors[first_task], errors[second_task])
-    finally:
-        unfinished = [task for task in tasks if not task.done()]
-        for task in unfinished:
-            task.cancel()
-        if unfinished:
-            await asyncio.gather(*unfinished, return_exceptions=True)
-
-
 def _stream_text(value: object) -> str:
     """The text of a streamed ``content`` value, in either gateway shape.
 
@@ -2269,7 +2348,8 @@ async def _complete_streaming_on_route(
                     first_raw = await chunk_iter.__anext__()
             except asyncio.TimeoutError as exc:
                 raise _TTFBTimeoutError(
-                    f"{route.label} در مهلت نخستین بایت پاسخ نداد."
+                    f"{route.label} در مهلت نخستین بایت پاسخ نداد.",
+                    may_have_completed=True,
                 ) from exc
             except StopAsyncIteration:
                 first_raw = None
@@ -2309,7 +2389,8 @@ async def _complete_streaming_on_route(
                     first_line = await iterator.__anext__()
             except asyncio.TimeoutError as exc:
                 raise _TTFBTimeoutError(
-                    f"{route.label} در مهلت نخستین بایت پاسخ نداد."
+                    f"{route.label} در مهلت نخستین بایت پاسخ نداد.",
+                    may_have_completed=True,
                 ) from exc
             except StopAsyncIteration:
                 first_line = None
@@ -2411,20 +2492,18 @@ async def _complete_on_route(
     *,
     system: str,
     user: str,
-    retry_on_timeout: bool = True,
+    retry_safe_rate_limit: bool = True,
     schema: dict | None = None,
     adaptive_capacity: bool = False,
     validate_response: Callable[[str], None] | None = None,
 ) -> str:
-    """One completion from one provider, with its own bounded retry budget.
+    """One completion from one provider, with bounded safe-request adjustments.
 
-    ``retry_on_timeout`` decides what a deadline miss means for the *same*
-    provider: with it (the default) the request is re-sent within the bounded
-    budget, without it the provider is left behind immediately. The chain uses
-    the second form for every provider that still has a successor, because a
-    provider that needed the whole deadline once will need it again — the
-    identical request is simply re-waiting — while the next provider may
-    answer in seconds.
+    Ambiguous transport failures are never retried or failed over because the
+    provider may already have generated an answer. Only explicit rate-limit
+    rejections may be retried on the final route; compatibility adjustments are
+    limited to explicit parameter rejections. The serial chain advances only
+    after an unambiguous failure.
     """
     url, headers, payload = _build_request_for(route, settings, system, user, schema=schema)
     ratio = settings.llm_token_estimation_chars_per_token
@@ -2624,58 +2703,64 @@ async def _complete_on_route(
             else:
                 METRICS.record_provider_event("llm", route.slug, "server_error")
 
-            if is_rate_limit and not retry_on_timeout and retry_after != 0.0:
-                cooldown = min(
-                    LLM_RATE_LIMIT_COOLDOWN_SECONDS,
-                    max(1.0, retry_after if retry_after is not None else 5.0),
-                )
-                _set_route_cooldown(session, route.slug, cooldown)
-                logger.warning(
-                    "LLM provider rate-limited provider=%s cooldown_seconds=%.1f; "
-                    "failing over immediately without sleeping",
-                    route.slug,
-                    cooldown,
-                )
-                raise
-
-            if timed_out and not retry_on_timeout:
-                logger.warning(
-                    "LLM request timed out provider=%s; trying the next provider "
-                    "instead of repeating the request (timeout_seconds=%.0f)",
-                    route.slug, timeout_seconds,
-                )
-                raise LLMTransientError(
-                    f"سرویس تولید جزوه در مهلت {timeout_seconds:.0f} ثانیه‌ای پاسخ نداد "
-                    "(NOTE_REQUEST_TIMEOUT_SECONDS را افزایش دهید یا "
-                    "NOTE_MAX_OUTPUT_TOKENS را کم کنید)."
-                ) from exc
-            if attempt >= MAX_TRANSIENT_RETRIES:
-                if is_rate_limit:
+            if is_rate_limit:
+                if not retry_safe_rate_limit and retry_after != 0.0:
+                    cooldown = min(
+                        LLM_RATE_LIMIT_COOLDOWN_SECONDS,
+                        max(1.0, retry_after if retry_after is not None else 5.0),
+                    )
+                    _set_route_cooldown(session, route.slug, cooldown)
+                    logger.warning(
+                        "LLM provider rate-limited provider=%s cooldown_seconds=%.1f; "
+                        "failing over after an explicit rejection",
+                        route.slug,
+                        cooldown,
+                    )
+                    raise
+                if attempt >= MAX_TRANSIENT_RETRIES:
                     _set_route_cooldown(
                         session,
                         route.slug,
                         min(LLM_RATE_LIMIT_COOLDOWN_SECONDS, max(1.0, retry_after or 5.0)),
                     )
-                if isinstance(exc, LLMTransientError):
                     raise
-                if timed_out:
-                    raise LLMTransientError(
-                        f"سرویس تولید جزوه در مهلت {timeout_seconds:.0f} ثانیه‌ای پاسخ نداد "
-                        "(NOTE_REQUEST_TIMEOUT_SECONDS را افزایش دهید یا "
-                        "NOTE_MAX_OUTPUT_TOKENS را کم کنید)."
-                    ) from exc
+                attempt += 1
+                METRICS.record_provider_event("llm", route.slug, "retry")
+                delay = _retry_delay_seconds(retry_after, attempt)
+                logger.warning(
+                    "LLM provider returned an explicit rate-limit rejection provider=%s "
+                    "retry=%d/%d delay=%.1fs",
+                    route.slug, attempt, MAX_TRANSIENT_RETRIES + 1, delay,
+                )
+                await asyncio.sleep(delay)
+                continue
+
+            # A timeout, disconnected stream, or server error can happen after
+            # the provider accepted and generated the request. Retrying here or
+            # failing over could create duplicate completions; stop this chain.
+            if isinstance(exc, LLMTransientError) and exc.may_have_completed:
+                raise
+            if isinstance(exc, asyncio.TimeoutError):
                 raise LLMTransientError(
-                    "سرویس تولید جزوه پس از چند تلاش در دسترس نبود."
+                    f"سرویس تولید جزوه در مهلت {timeout_seconds:.0f} ثانیه‌ای پاسخ نداد؛ "
+                    "برای جلوگیری از تولید تکراری، مسیر جایگزین خودکار اجرا نشد "
+                    "(NOTE_REQUEST_TIMEOUT_SECONDS را افزایش دهید یا "
+                    "NOTE_MAX_OUTPUT_TOKENS را کم کنید).",
+                    may_have_completed=True,
                 ) from exc
-            attempt += 1
-            METRICS.record_provider_event("llm", route.slug, "retry")
-            delay = _retry_delay_seconds(retry_after, attempt)
-            logger.warning(
-                "LLM transient failure provider=%s (attempt %d/%d; %s); retrying in %.1fs",
-                route.slug, attempt, MAX_TRANSIENT_RETRIES + 1,
-                type(exc).__name__, delay,
-            )
-            await asyncio.sleep(delay)
+            if isinstance(exc, aiohttp.ClientError):
+                raise LLMTransientError(
+                    "پاسخ ارائه‌دهنده پس از ارسال درخواست قطع شد؛ برای جلوگیری از "
+                    "تولید تکراری، مسیر جایگزین خودکار اجرا نشد.",
+                    may_have_completed=True,
+                ) from exc
+            if isinstance(exc, LLMTransientError):
+                raise
+            raise LLMTransientError(
+                "سرویس تولید جزوه موقتاً در دسترس نبود.",
+                may_have_completed=True,
+            ) from exc
+
 
 
 async def get_json(
@@ -2789,7 +2874,6 @@ async def _dispatch_across_routes(
     settings: Settings,
     call_route: Callable[[NoteRoute, bool], Awaitable[_T]],
     *,
-    hedge_route: Callable[[NoteRoute, bool], Awaitable[_T]] | None = None,
     pool_owner: object | None = None,
     wait_for_capacity: bool = True,
     reservation_tokens: int = 0,
@@ -2807,70 +2891,7 @@ async def _dispatch_across_routes(
     # A wider local pool turns ordinary same-process contention into quota
     # denial and unnecessary fallback instead of waiting for an existing lease.
     budgets = tuple(_provider_budget(settings, route, index) for index, route in indexed_routes)
-    # Duplicate hedged completions spend scarce provider quota; disabled for the
-    # approved routes even if a stale deployment sets the legacy knob nonzero.
-    hedge_after = 0.0
-
-    if (
-        hedge_after > 0
-        and len(indexed_routes) >= 2
-        and hedge_route is not None
-        and _route_cooldown_remaining(session, routes[0].slug) <= 0
-    ):
-        primary_lease = pool.try_acquire(
-            routes[0].slug, budgets[0].max_in_flight
-        )
-        if primary_lease is not None:
-            def _make_primary() -> Awaitable[_T]:
-                return _run_with_lease(
-                    routes[0],
-                    primary_lease,
-                    lambda: hedge_route(routes[0], len(routes) == 1),
-                )
-
-            async def _run_backup() -> _T:
-                backup_limit = budgets[1].max_in_flight
-                acquired_b = await pool.acquire_any(
-                    [(routes[1].slug, backup_limit)],
-                    timeout=getattr(settings, "llm_slot_wait_timeout", 30.0) if wait_for_capacity else 0.0,
-                )
-                if acquired_b is None:
-                    if not wait_for_capacity:
-                        METRICS.record_learning_capacity_denial()
-                    raise LLMTransientError(
-                        "ظرفیت هم‌زمان سرویس پشتیبان تولید جزوه تکمیل است."
-                    )
-                _, backup_lease, _ = acquired_b
-                METRICS.record_failover("llm", routes[0].slug, routes[1].slug)
-                return await _run_with_lease(
-                    routes[1],
-                    backup_lease,
-                    lambda: hedge_route(routes[1], len(routes) == 2),
-                )
-
-            try:
-                return await _hedge_two(_make_primary, _run_backup, hedge_after)
-            except _PrimaryEarlyFailure as early:
-                failures.append(early.exc)
-                descriptions.append(f"{routes[0].label}: {type(early.exc).__name__}")
-                logger.warning(
-                    "note provider failed; trying the next one provider=%s error=%s "
-                    "detail=%s",
-                    routes[0].slug, type(early.exc).__name__, _failure_detail(early.exc),
-                )
-                indexed_routes = indexed_routes[1:]
-            except _HedgedFailures as both:
-                for route, exc in ((routes[0], both.first), (routes[1], both.second)):
-                    failures.append(exc)
-                    descriptions.append(f"{route.label}: {type(exc).__name__}")
-                    logger.warning(
-                        "note provider failed; trying the next one provider=%s error=%s "
-                        "detail=%s",
-                        route.slug, type(exc).__name__, _failure_detail(exc),
-                    )
-                indexed_routes = indexed_routes[2:]
-
-    previous_failed_slug: str | None = routes[0].slug if failures else None
+    previous_failed_slug: str | None = None
     wait_timeout = float(getattr(settings, "llm_slot_wait_timeout", 30.0)) if wait_for_capacity else 0.0
     rpm_waited_slugs: set[str] = set()
 
@@ -3036,6 +3057,13 @@ async def _dispatch_across_routes(
         try:
             result = await _run_with_lease(route, lease, _reserved_call)
         except LLMError as exc:
+            if isinstance(exc, LLMTransientError) and exc.may_have_completed:
+                logger.error(
+                    "LLM route outcome is ambiguous; stopping failover to avoid duplicate generation "
+                    "provider=%s task=%s",
+                    route.slug, task,
+                )
+                raise
             previous_failed_slug = route.slug
             failures.append(exc)
             descriptions.append(f"{route.label}: {type(exc).__name__}")
@@ -3087,7 +3115,7 @@ async def complete(
             settings,
             system=system,
             user=user,
-            retry_on_timeout=is_last,
+            retry_safe_rate_limit=is_last,
         )
 
     estimated_input = estimate_tokens(
@@ -3098,7 +3126,7 @@ async def complete(
         estimated_input, max(1, int(settings.note_max_output_tokens))
     )
     return await _dispatch_across_routes(
-        routes, session, settings, _call, hedge_route=_call,
+        routes, session, settings, _call,
         reservation_tokens=estimated_input + output_reserve,
         task=task,
         estimated_input_tokens=estimated_input,
@@ -3327,7 +3355,7 @@ async def _complete_json_on_route(
     *,
     system: str,
     user: str,
-    retry_on_timeout: bool,
+    retry_safe_rate_limit: bool,
     schema: dict | None = None,
     strict_json: bool = False,
     adaptive_capacity: bool = False,
@@ -3350,7 +3378,7 @@ async def _complete_json_on_route(
 
     raw = await _complete_on_route(
         route, session, settings, system=system, user=user,
-        retry_on_timeout=retry_on_timeout, schema=schema, adaptive_capacity=adaptive_capacity,
+        retry_safe_rate_limit=retry_safe_rate_limit, schema=schema, adaptive_capacity=adaptive_capacity,
         validate_response=parse,
     )
     if parsed is not None:
@@ -3457,7 +3485,7 @@ async def complete_json(
             settings,
             system=system,
             user=user,
-            retry_on_timeout=is_last,
+            retry_safe_rate_limit=is_last,
             schema=schema,
             strict_json=strict_json,
             adaptive_capacity=adaptive_capacity,
@@ -3478,7 +3506,7 @@ async def complete_json(
         token = _SAMPLING_TEMPERATURE.set(min(2.0, max(0.0, float(sampling_temperature))))
     try:
         return await _dispatch_across_routes(
-            routes, session, settings, _call_json, hedge_route=_call_json,
+            routes, session, settings, _call_json,
             pool_owner=pool_owner, wait_for_capacity=wait_for_capacity,
             reservation_tokens=estimated_input + output_reserve,
             task=task or "UNSPECIFIED",

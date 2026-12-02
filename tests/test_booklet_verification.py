@@ -56,7 +56,11 @@ def test_fully_valid_has_all_scores_and_does_not_require_a_provider():
     assert report.passed
     assert report.issues == []
     assert (report.coverage_score, report.structural_score, report.evidence_score) == (1, 1, 1)
-    assert delivered.verification_report == report
+    assert delivered.verification_report.passed == report.passed
+    assert delivered.verification_report.issues == report.issues
+    assert delivered.verification_report.repair_budget == 1
+    assert delivered.verification_report.repair_calls == 0
+    assert delivered.verification_report.verification_calls == 0
     assert "verification_report" not in delivered.to_payload()
 
 
@@ -95,7 +99,7 @@ def test_unreferenced_source_block_can_be_repaired_from_its_own_evidence():
         return {"sections": [{"heading": "Optics", "paragraphs": ["Optics describes how the mirror reflects visible light."]}]}
 
     writer = n.SectionWriter(make_settings(note_strict_grounding=False, note_completeness_fill=True,
-                                           note_max_repair_attempts=1), object())
+                                           note_repair_budget=1), object())
     with patch.object(n, "complete_json", side_effect=provider):
         result = asyncio.run(verify_and_repair(notes, document, plan, writer))
     assert len(requests) == 1
@@ -103,6 +107,7 @@ def test_unreferenced_source_block_can_be_repaired_from_its_own_evidence():
     assert "Optics describes how the mirror reflects visible light." in requests[0]["source_evidence"]
     assert any(second in section.source_block_ids for section in result.sections)
     assert result.verification_report is not None
+    assert result.verification_report.repair_calls == 1
     assert "missing_source_block" not in {issue.code for issue in result.verification_report.issues}
 
 
@@ -222,16 +227,16 @@ def test_cap_is_total_not_per_issue_or_per_pass_and_retains_other_nodes():
         calls.append(data["target"]["section_id"])
         return {"sections": [data["section"], data["section"]]}  # malformed two-node edit
 
-    settings = make_settings(note_compile=False, note_strict_grounding=True, note_max_repair_attempts=3)
+    settings = make_settings(note_compile=False, note_strict_grounding=True, note_repair_budget=3)
     with patch.object(n, "complete_json", complete):
         retained = asyncio.run(verify_and_repair(draft, document, plan, n.SectionWriter(settings, object())))
     assert calls == ["node-1", "node-2", "node-3"]
-    assert len(calls) == n.MAX_NOTE_REPAIR_ATTEMPTS
+    assert len(calls) == settings.note_repair_budget
     assert not retained.verification_report.passed
     assert retained.sections == draft.sections
 
 
-def test_unlimited_setting_visits_every_defective_node_once():
+def test_size_scaled_budget_is_bounded_and_visits_each_node_at_most_once():
     facts = tuple(f"ارتفاع نمونهٔ آزمایشی برابر {50 + i} mm است." for i in range(6))
     document, plan, notes = artifact(*facts)
     draft = replace(notes, sections=tuple(replace(item, paragraphs=("ارتفاع نمونه بررسی شد.",))
@@ -244,11 +249,38 @@ def test_unlimited_setting_visits_every_defective_node_once():
         calls.append(data["target"]["section_id"])
         return {"sections": [data["section"], data["section"]]}  # safely rejected
 
-    writer = n.SectionWriter(make_settings(note_strict_grounding=True, note_max_repair_attempts=-1), object())
+    writer = n.SectionWriter(make_settings(note_strict_grounding=True, note_repair_budget=8), object())
     with patch.object(n, "complete_json", side_effect=provider):
         retained = asyncio.run(verify_and_repair(draft, document, plan, writer))
-    assert calls == [f"node-{i}" for i in range(1, 7)]
+    assert calls == [f"node-{i}" for i in range(1, 4)]
+    assert retained.verification_report.repair_calls == 3
+    assert retained.verification_report.repair_budget == 3
+    assert retained.verification_report.repair_budget_exhausted
+    assert len(retained.verification_report.repair_attempts) == 3
     assert retained.verification_report is not None and not retained.verification_report.passed
+
+
+def test_semantic_verification_timeout_remains_unverified_and_not_passed():
+    source = "دارو فقط همراه غذا مصرف شود تا از عارضه گوارشی جلوگیری شود."
+    document, plan, notes = artifact(source, SECOND)
+    assertion = "برای جلوگیری از عارضه گوارشی دارو باید فقط با غذا مصرف شود."
+    draft = replace(notes, sections=(replace(notes.sections[0], paragraphs=(assertion,)), notes.sections[1]))
+    calls = []
+
+    async def timeout(_session, _settings, *, task, **_kwargs):
+        calls.append(task)
+        raise TimeoutError("synthetic verifier timeout")
+
+    settings = make_settings(note_compile=False, note_strict_grounding=True)
+    with patch.object(n, "complete_json", timeout):
+        result = asyncio.run(verify_and_repair(draft, document, plan, n.SectionWriter(settings, object())))
+
+    assert calls == ["BOOKLET_VERIFY"]
+    assert result.verification_report is not None
+    assert not result.verification_report.passed
+    assert "semantic_unverified" in {issue.code for issue in result.verification_report.issues}
+    assert result.verification_report.verification_calls == 1
+    assert result.verification_report.repair_calls == 0
 
 
 def test_semantic_verification_checks_only_ambiguous_assertion_and_reuses_verdict():
@@ -270,6 +302,8 @@ def test_semantic_verification_checks_only_ambiguous_assertion_and_reuses_verdic
         result = asyncio.run(verify_and_repair(draft, document, plan, n.SectionWriter(settings, object())))
     assert calls == ["BOOKLET_VERIFY"]
     assert result.verification_report.passed
+    assert result.verification_report.verification_calls == 1
+    assert result.verification_report.repair_calls == 0
 
 
 def test_missing_topic_can_be_restored_without_sending_unrelated_sections():

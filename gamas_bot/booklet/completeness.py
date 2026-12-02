@@ -56,6 +56,11 @@ Design rules (deliberately conservative):
   does not relax any existing gate; the same artifacts (plan, sections, source
   blocks) are read and every existing verifier keeps its behaviour.
 
+These are the three completeness reports, not the whole acceptance taxonomy:
+:mod:`gamas_bot.booklet.verification` separately reports structural validity
+and source-grounded content correctness. Together, the two APIs keep all four
+pipeline concerns explicit without combining their scores.
+
 Vocabulary used below: a *planned topic* is a
 :class:`gamas_bot.document_model.PlanTopic`; a *node* is a content-bearing
 booklet section.

@@ -3,23 +3,19 @@
 ## Approved text-generation routes
 
 For the results-screen and billing behavior after transcription, see
-[Features](FEATURES.md#audio-and-video) and [Billing](BILLING.md#transcription-charges).
+[Features](FEATURES.md) and [Billing](BILLING.md#transcription-charges).
 
 Only **Gemini**, **AvalAI** and **OpenRouter** are routable. Shared
 OpenAI-compatible HTTP/schema code serves AvalAI and OpenRouter; it does not
 register a fourth provider. Speech-to-text is a separate pipeline below.
 
-| Provider | Key | Default model | Default API base |
-| --- | --- | --- | --- |
-| Gemini | `GEMINI_API_KEY` | `gemini-3.5-flash-lite` | `https://generativelanguage.googleapis.com/v1beta` |
-| AvalAI | `AVALAI_API_KEY` | `deepseek-v4.1-flash` | `https://api.avalai.ir/v1` |
-| OpenRouter | `OPENROUTER_API_KEY` | `nvidia/nemotron-3.5-super-vl:free` | `https://openrouter.ai/api/v1` |
-
-Default availability: `NOTE_PROVIDERS=avalai,gemini,openrouter`. Missing keys
-skip a route. Removed/unknown slugs and old dedicated credentials are ignored
-with safe warnings from either `.env` or the process environment; they cannot
-activate providers or brick startup. See [Configuration](CONFIGURATION.md) for
-approved legacy-slot compatibility and how to disable a route fully.
+The routable providers are Gemini, AvalAI and OpenRouter. Their environment
+variable names, defaults and API-base overrides are listed once in
+[`.env.example`](../.env.example). Missing keys skip a route. Removed/unknown
+slugs and retired credentials are ignored with safe warnings from `.env` or the
+process environment; they cannot activate a provider or brick startup. Generic
+`NOTE_PROVIDER`, `NOTE_API_KEY`, `NOTE_BASE_URL` and `NOTE_MODEL` variables do
+not select a route. See [Configuration](CONFIGURATION.md) for the setup map.
 
 ### Task priorities
 
@@ -73,8 +69,11 @@ added via `register_model_profile`, `register_provider_profile`, and
 Streaming, usage parsing (including `cached_tokens` and `reasoning_tokens`),
 finish-reason/truncation checks, and bounded local JSON/domain validation remain
 in place. A malformed or truncated answer is never silently accepted or
-delivered as a partial booklet. Healthy requests are not hedged, even if the
-legacy hedge setting is nonzero.
+delivered as a partial booklet. Requests are dispatched serially. A fallback
+starts only after an unambiguous rejection and release of the selected route's
+lease; ambiguous timeouts, disconnects and server errors stop the chain to avoid
+a duplicate completion. Only explicit rate-limit rejections may be retried,
+within a bounded budget. No hedge mode or hedge-delay setting is supported.
 
 The checked-in reference profiles distinguish model context, input and output
 caps from application budgets:
@@ -91,11 +90,11 @@ use configurable deployment ceilings rather than inheriting these limits. The
 native Google route can use [`models.countTokens`](https://ai.google.dev/api/tokens)
 with the sanitized generation request; failure or an unsupported endpoint falls
 back to estimation. The counter is not sent to custom proxies.
-Operating defaults remain **262144 context / 64000 chunk characters / 20000
-pack target / 65536 output**, with `NOTE_COMPILE=false`; never substitute a
-reference context window for the output budget. Verify current model
-documentation and entitlement before changing a deployment. Offline tests do
-not verify live compatibility.
+The request-budget defaults, chunking rules and synthesis switch are described
+in [the booklet pipeline](BOOKLET_PIPELINE.md#4-the-limit-taxonomy) and
+[Operations](OPERATIONS.md#host-sizing). Never substitute a reference context
+window for the output budget. Verify current model documentation and entitlement
+before changing a deployment; offline tests do not verify live compatibility.
 
 These are **model request / model output** budgets, not a source limit. A
 provider that cannot accept the whole source does not cause the source to be
@@ -106,13 +105,13 @@ merges the outputs. The limit taxonomy (SOURCE / MODEL REQUEST / MODEL OUTPUT
 
 ### Quota budgets and reliability
 
-AvalAI defaults: **35 RPM, 750000 TPM, 3 in flight**. OpenRouter defaults:
-**10 RPM, 15 RPD, 1 in flight**. Gemini defaults to **1 in flight** with
-RPM/TPM/RPD unset (zero); configure those from the actual AI Studio project,
-not an assumed free-tier guarantee. The local pool and the shared ledger
-both use the tighter of the provider limit and the primary/fallback limit
-(defaults 3/1), so an in-process job can wait for a real provider slot instead
-of being admitted locally and immediately denied by the ledger.
+The per-provider request/token/daily caps and their defaults are listed in
+[`.env.example`](../.env.example). Configure Gemini caps from the actual AI
+Studio project, not an assumed free-tier guarantee. The local pool and shared
+ledger use the tighter of provider limits and primary/fallback role limits; this
+lets an in-process job wait for a real provider slot instead of being admitted
+locally and immediately denied by the ledger. The exact values remain in the
+environment inventory rather than being copied here.
 
 The shared SQLite/WAL ledger uses `BEGIN IMMEDIATE` to reserve request/token
 budgets and in-flight capacity atomically across processes sharing the same
@@ -258,18 +257,9 @@ routine CI. Never paste keys, private text or provider bodies into a report.
 
 ## Speech-to-text providers
 
-`STT_PROVIDERS` defaults to `speechmatics,deepgram,openai_compatible`:
-Speechmatics primary, Deepgram non-blocking overflow, then an explicitly
-configured OpenAI-compatible **transcription** endpoint. `STT_LANGUAGE=fa`
-selects Persian. This STT transport is not a generic LLM route.
-
-| Setting | Default | Notes |
-| --- | --- | --- |
-| `SPEECHMATICS_API_KEY` | empty | required for Speechmatics |
-| `SPEECHMATICS_MODEL` | `enhanced` | batch API |
-| `DEEPGRAM_API_KEY` | empty | required for Deepgram |
-| `DEEPGRAM_MODEL` | `nova-3` | Persian-capable model |
-| `DEEPGRAM_BASE_URL` | `https://api.deepgram.com/v1` | configurable base |
-| `STT_OPENAI_BASE_URL` / `STT_OPENAI_API_KEY` | empty / empty | separately configured gateway |
-| `STT_OPENAI_MODEL` | `whisper-1` | model on that gateway |
-| `STT_OPENAI_MAX_UPLOAD_BYTES` | 25000000 | decimal upload ceiling; compatible gateways may differ |
+Speech-to-text is a separate pipeline from text generation. Speechmatics is the
+primary route, Deepgram handles non-blocking overflow, and an explicitly
+configured OpenAI-compatible **transcription** endpoint is the last route.
+Persian is the default language. Provider keys, model IDs, endpoint overrides,
+route order and upload limits are maintained once in [`.env.example`](../.env.example).
+This is not a generic LLM route.

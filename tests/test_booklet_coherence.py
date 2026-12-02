@@ -18,6 +18,7 @@ def _multi_topic_plan_with_outline() -> ContentPlan:
         unit_ids=("b1",),
         critical_terms=("Metformin", "AMPK", "HbA1c"),
         important_numbers=("۵۰۰ میلی‌گرم",),
+        chapter_id="ch01", chapter_title="داروهای خوراکی دیابت نوع ۲",
     )
     t2 = PlannedTopic(
         topic_id="t002",
@@ -27,6 +28,7 @@ def _multi_topic_plan_with_outline() -> ContentPlan:
         depends_on=("t001",),
         critical_terms=("Metformin", "eGFR", "اسیدوز لاکتیک"),
         important_numbers=("۳۰",),
+        chapter_id="ch01", chapter_title="داروهای خوراکی دیابت نوع ۲",
     )
     t3 = PlannedTopic(
         topic_id="t003",
@@ -34,31 +36,11 @@ def _multi_topic_plan_with_outline() -> ContentPlan:
         unit_ids=("b3",),
         depends_on=("t002",),
         critical_terms=("SGLT2", "HbA1c", "eGFR"),
+        chapter_id="ch01", chapter_title="داروهای خوراکی دیابت نوع ۲",
     )
-    outline_artifact = {
-        "units": [
-            {"id": "u0-100", "start": 0, "end": 100},
-            {"id": "u100-200", "start": 100, "end": 200},
-            {"id": "u200-300", "start": 200, "end": 300},
-        ],
-        "outline": {
-            "chapters": [
-                {
-                    "id": "ch01",
-                    "title": "داروهای خوراکی دیابت نوع ۲",
-                    "topics": [
-                        {"id": "t001", "title": "مکانیسم اثر متفورمین", "source_unit_ids": ["u0-100"]},
-                        {"id": "t002", "title": "عوارض و منع مصرف متفورمین", "source_unit_ids": ["u100-200"]},
-                        {"id": "t003", "title": "مهارکننده‌های SGLT2", "source_unit_ids": ["u200-300"]},
-                    ],
-                }
-            ]
-        },
-    }
     return ContentPlan(
         document_id="doc-1",
         topics=(t1, t2, t3),
-        metadata=(("global_outline", json.dumps(outline_artifact, ensure_ascii=False)),),
     )
 
 

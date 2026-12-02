@@ -22,16 +22,18 @@ python -m unittest discover -s tests -q
 python -m gamas_bot.media_worker check
 ```
 
-The Mini App has its own gate (Node 20+, run from `miniapp/`):
+The Mini App has its own gate (Node.js/npm compatible with the locked Vite 5 toolchain, run from `miniapp/`):
 
 ```bash
 cd miniapp && npm ci && npm test && npm run build
 ```
 
-`npm test` is vitest + jsdom and walks all four tabs against the real JSON
-shapes; `npm run build` is `tsc -b && vite build` and is what actually ships to
-`/app`. CI covers the Python suite only, so a red `npm test` is only visible if
-someone runs it.
+`npm test` runs Vitest + jsdom with mocked `fetch` responses for the four tabs;
+it is a UI/API-client contract test, not a live WSGI integration test. The
+Python `tests/test_webapp_api.py` suite exercises the server routes separately.
+`npm run build` is `tsc -b && vite build` and produces the bundle served at
+`/app`. CI currently covers the Python suite only, so the Mini App gate must be
+run separately.
 
 Also run the workflow's **Migration integrity (fresh v3 database)** Python
 block: create a temporary `Database`, connect, compare applied SQL filenames

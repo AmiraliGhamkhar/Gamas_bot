@@ -89,8 +89,6 @@ class SubscriptionTestCase(IsolatedAsyncioTestCase):
             subscription_required=True,
             subscription_channel="@gamas_AI",
             # Raw-only: no note API, so no test ever reaches the network.
-            note_api_key="",
-            note_api_base_url="",
         )
         self.settings.temp_dir.mkdir(parents=True, exist_ok=True)
         self.db = db_module.Database(self.settings.db_path)

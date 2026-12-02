@@ -9,7 +9,7 @@ from unittest import mock
 
 from gamas_bot import notes as n
 from gamas_bot.document_model import NormalizedDocument, plan_from_document
-from gamas_bot.llm import LLMContextOverflowError, LLMOutputBudgetError
+from gamas_bot.llm import LLMContextOverflowError, LLMOutputBudgetError, LLMError
 from tests.support import make_settings
 
 
@@ -142,6 +142,21 @@ class BookletSynthesisTests(unittest.IsolatedAsyncioTestCase):
                 result = await self.synthesize(lambda _, proposal=proposal: proposal)
                 self.assertEqual(result, replace(self.baseline, quality_state=n.QUALITY_RECOVERED))
                 self.assertEqual(result.sections[0].source_block_ids, self.sections[0].source_block_ids)
+
+    async def test_provider_invalid_response_and_timeout_keep_baseline_without_retrying(self):
+        for failure_type in (LLMError, ValueError, TimeoutError):
+            with self.subTest(failure_type=failure_type.__name__):
+                calls = []
+
+                def fail_once(request, *, _calls=calls, _failure_type=failure_type):
+                    _calls.append(request["level"])
+                    raise _failure_type("synthetic compile failure")
+
+                result = await self.synthesize(fail_once)
+                self.assertEqual(calls, ["whole"])
+                self.assertEqual(result.sections, self.baseline.sections)
+                self.assertEqual(result.input_ranges, self.baseline.input_ranges)
+                self.assertEqual(result.quality_state, n.QUALITY_RECOVERED)
 
     async def test_reordering_moves_an_independent_chapter_not_its_prerequisite(self):
         self.document = NormalizedDocument.from_source_text(

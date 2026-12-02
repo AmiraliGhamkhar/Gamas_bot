@@ -3,7 +3,7 @@
 > **Historical audit — not current documentation.** This page records one earlier
 > checkout and the measurements taken on it. Line numbers, file inventories,
 > test counts, migration numbers and "planned" phases may no longer match the
-> code. Current operator guides live in [docs/](../docs/README.md); treat
+> code. Current operator guides live in [docs/](../README.md); treat
 > `gamas_bot/` as the source of truth.
 
 **Decision:** Candidate for controlled staging/canary after the offline gate. Live provider latency, quota entitlement, cost, and human educational quality remain unverified; do not treat this report as production sign-off. No deployment, push, or production-data changes were performed.
@@ -26,7 +26,7 @@ The common pipeline preserves normalized source blocks and locators, plans topic
 | Benchmark and release report | `scripts/booklet_regression_bench.py`, `AUDIT/PHASE_8_ROLLOUT.md` |
 | Operator docs | `.env.example`, `docs/{CHANGELOG,CONFIGURATION,FEATURES,OPERATIONS,PROVIDERS,TESTING}.md` |
 
-Already on `main` at `5af2483`: new planning/segmentation/verification modules, `gamas_bot/{note_planning,semantic_segments,booklet_synthesis,booklet_verification}.py`, with changes to normalized extraction, transcript and presentation handling, section writing and evidence checking. See the [Phase 0 inventory](PHASE_0_PIPELINE.md) for the original data flow. Use `git diff --name-status e2148f4` after committing the candidate for the full cross-phase file inventory.
+Already on `main` at `5af2483`: new planning/segmentation/verification modules, `gamas_bot/{note_planning,semantic_segments,booklet_synthesis,booklet_verification}.py`, with changes to normalized extraction, transcript and presentation handling, section writing and evidence checking. See the [Phase 0 inventory](AUDIT_PHASE_0_PIPELINE.md) for the original data flow. Use `git diff --name-status e2148f4` after committing the candidate for the full cross-phase file inventory.
 
 - **Deleted files:** none. Since `e2148f4`, the old full-draft compiler (`_compile_pass`, `_compile_once`, `_compile_in_groups`, `_gate_compiled`, `compile_groups`) and overlapping legacy repair routines (`_audit_and_repair`, `_repair_once`, `repair_request_document`, `merge_repaired_sections`) were retired. `ChunkOutcome` and `_block_keys` were retired with the old code. `fill_coverage_gaps` remains a compatibility entry point into the capped verifier. The standalone AI review planner still exists, but production booklet delivery no longer calls it.
 - **Preserved:** approved provider configuration and fallback order, quiz/flashcard routing, user ledger and subscription gates, stored booklet JSON/readers, raw and artifact recovery, renderer templates, RTL/fonts and legacy configuration readers. Prompt credential redaction and backend-artifact scrubber ASTs are unchanged from `e2148f4`.
@@ -98,7 +98,7 @@ user source.
    sudo journalctl -u gamas-bot -n 80 --no-pager
    ```
 
-   For cPanel follow [the existing watchdog update procedure](../docs/CPANEL.md#6-update-safely); for Windows use [the launcher guide](../docs/WINDOWS.md). Run the preflight under the service’s effective configuration. Re-enable the watchdog only after health and logs are clean. Never point two instances at one Telegram session or one production database.
+   For cPanel follow [the current update runbook](../OPERATIONS.md#updates); for Windows use [the launcher guide](../DEPLOYMENT.md). Run the preflight under the service’s effective configuration. Re-enable the watchdog only after health and logs are clean. Never point two instances at one Telegram session or one production database.
 3. After explicit live-test approval, smoke-test a short and a long representative source, successful and partial retrieval, note-provider failover, and one ledger settlement. First enable optional synthesis (then planner, separately) only if the measured cost/quality warrants it. A rise in completion misreporting, double debit, loss of source/range coverage, authorization failures, or sustained budget/latency regression is a stop condition. Compare aggregate logs; do not copy secrets or user sources to the report.
 4. **Rollback:** disable optional planner/compile for a cost-only regression. For correctness or lifecycle regressions, stop/drain the candidate, restore the pinned previous release and compatible config/dependencies, preflight, and restart a single instance. This change has no schema migration, so prefer keeping the current compatible database to preserve intervening credits and submissions. If another migration crossed the deployment window, roll code and compatible data back together following the existing backup procedure, reconciling intervening ledger activity before any restore.
 

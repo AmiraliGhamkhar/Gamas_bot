@@ -1,27 +1,55 @@
 # Features
 
-## 1. Media & Document Intake
-- **Audio & Video**: Voice notes, MP3, M4A, OGG, WAV, MP4, MKV, and WebM are normalized via `ffmpeg` and transcribed using configured STT providers.
-- **Documents**: Extracts text from `.pdf`, `.docx`, `.pptx`, `.txt`, `.md`, `.csv`, and `.tsv` files.
-- **Library**: Every processed file and generated output is saved to the user's personal library.
+This page summarizes the user-facing workflows in the current bot and Mini App.
+Exact settings, routes and pipeline behavior are documented in the linked
+operator and maintainer guides.
 
-## 2. Booklets & Interactive Quizzes
-- **Full Booklet (`📘 جزوهٔ کامل — Word + PDF`)**: Source-grounded structured notes exported as Word, PDF, and an interactive HTML review sheet.
-- **Quick Review (`⚡ مرور سریع — Word + PDF`)**: Condensed study summary in Word and PDF.
-- **Interactive Quizzes**: Multiple-choice and review questions generated from document content, playable in the Telegram Mini App.
-- **Complete processing**: a long source is never truncated to fit a model request — it is chunked, every chunk is processed, and the result is verified against the full source before delivery. See [the booklet pipeline](BOOKLET_PIPELINE.md).
+## Media and documents
 
-## 3. Free Office (`آفیس رایگان`)
-- Accepts multi-message pasted text or text files (`.txt`, `.md`, `.markdown`, `.csv`, `.tsv`).
-- Uses the same unified output UI as booklet creation:
-  - `📘 جزوهٔ کامل — Word + PDF` (builds Word + PDF + HTML booklet)
-  - `📝 Word`
-  - `📊 Excel`
-  - `📖 PowerPoint`
-  - `📕 PDF`
-- Enforces configurable character, file-size, and concurrency limits.
+- Users can submit supported audio/video, voice messages and PowerPoint
+  presentations for transcription. Media is decoded by the PyAV-backed worker;
+  there is no system `ffmpeg` requirement. Speech recognition uses the configured
+  STT route order.
+- The bot extracts text from supported PDF, DOCX, PPTX, TXT, Markdown, CSV and
+  TSV inputs. Image-only PDFs are not OCRed.
+- Transcript-first delivery is preserved when optional note generation or
+  rendering fails. A completed job offers the available outputs through
+  Telegram download actions.
 
-## 4. Mini App
-- **Library Tab**: Browse saved documents, booklets, and Office exports.
-- **Review Tab**: Interactive spaced-repetition flashcards and quizzes.
-- **Wallet & Referrals**: View coin balance, transaction history, and referral links.
+## Notes, booklets and quizzes
+
+- The document workflow offers full source-grounded notes and a quick-review
+  form. Structured notes can be rendered to Word and PDF; the full booklet may
+  also include a standalone interactive HTML review sheet.
+- Long source material is planned and split according to provider-aware budgets;
+  the pipeline checks source coverage and reports incomplete outcomes rather
+  than silently truncating the input. See the
+  [booklet pipeline](BOOKLET_PIPELINE.md).
+- Users can request multiple-choice quizzes from their material and review them
+  in the Mini App's **مرور** tab.
+
+## Free Office
+
+The **آفیس رایگان** workflow accepts pasted text and supported text files. It
+can build a full booklet or selected Word, Excel, PowerPoint and PDF outputs.
+Its jobs are subject to file, content, concurrency and output limits; they do
+not spend the user's transcription credit. See [Configuration](CONFIGURATION.md)
+and [Operations](OPERATIONS.md).
+
+## Telegram Mini App
+
+The same-origin React app is served under `/app/` and uses `/api/v1/*` for
+account, library, private Review, public Explore, and reward endpoints. The four
+tabs currently shown are:
+
+1. **مرور** — questions from the user's own Study Packs and older resolvable
+   library groups; records answers and can submit a question for Explore review.
+2. **کتابخانه** — Study Packs, processing state, assets and private downloads.
+3. **اکسپلور** — a cursor-paginated public question feed; a correct answer to
+   an approved question may earn reward points.
+4. **حساب من** — identity, credit, plan, payments, referrals and rewards. A
+   **کیف پول** sheet links purchase actions back to the Telegram bot.
+
+The server is authoritative for identity, ownership, ranking, prices, balances,
+answers and rewards. See [API Contract](../API_CONTRACT.md) and
+[Mini App design](../miniapp/DESIGN.md).

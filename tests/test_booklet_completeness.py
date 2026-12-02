@@ -513,9 +513,26 @@ def test_diagnose_reports_semantic_and_detail_beside_the_range_answer(fixture):
 
 
 def _generic_provider():
-    """A provider that answers every generation request with one vague section."""
+    """Offline planner plus a deliberately vague generation response."""
+    import json
+
+    def plan(user):
+        data = json.loads(user)
+        if "source_units" in data:
+            refs = [unit["id"] for unit in data["source_units"]]
+        else:
+            refs = [ref for outline in data["local_outlines"] for chapter in outline["chapters"]
+                    for topic in chapter["topics"] for ref in topic["source_unit_ids"]]
+        return {"title": "جزوه", "chapters": [{"id": "c1", "title": "فصل", "topics": [
+            {"id": f"t{i}", "title": f"موضوع {i}", "description": f"محتوای منبع {i}",
+             "source_unit_ids": [ref], "required_dimensions": [], "key_terms": [],
+             "important_numbers": [], "dependencies": []}
+            for i, ref in enumerate(refs)
+        ]}]}
 
     async def provider(_session, _settings, *, task, user, **_kwargs):
+        if task == "BOOKLET_PLAN":
+            return plan(user)
         if task == "BOOKLET_GENERATION":
             return {"title": "جزوهٔ فشار خون", "sections": [{"heading": "بخش ۱", "paragraphs": ["متن نمونه"]}]}
         if task == "BOOKLET_COMPILE":
@@ -529,7 +546,8 @@ def test_a_fully_processed_but_contentless_booklet_is_incomplete(fixture):
     """The original defect: every range processed, nothing educational kept."""
     document, plan = fixture
     settings = make_settings(avalai_api_key="k", note_compile=False)
-    with patch.object(n, "complete_json", _generic_provider()):
+    provider = _generic_provider()
+    with patch("gamas_bot.booklet.outline.complete_json", provider), patch.object(n, "complete_json", provider):
         notes = asyncio.run(n.structure_document(document, settings, object()))
 
     result = assess_booklet_completeness(notes, document, plan)
@@ -547,7 +565,8 @@ def test_the_pipeline_trace_carries_the_three_dimensions(fixture):
     document, _plan = fixture
     settings = make_settings(avalai_api_key="k", note_compile=False)
     trace = PipelineTrace()
-    with patch.object(n, "complete_json", _generic_provider()):
+    provider = _generic_provider()
+    with patch("gamas_bot.booklet.outline.complete_json", provider), patch.object(n, "complete_json", provider):
         asyncio.run(generate(document.text, settings, object(), trace=trace))
 
     assert trace.coverage is not None and trace.coverage.complete is True

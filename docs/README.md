@@ -1,19 +1,33 @@
-# Documentation Index
+# Documentation index
 
-| Guide | Purpose |
+Read current behavior here; archived material is not an instruction source.
+
+## Product and system
+
+| Topic | Authoritative document |
 | --- | --- |
-| [FEATURES.md](FEATURES.md) | User-facing features, Free Office, booklets, and Mini App |
-| [CONFIGURATION.md](CONFIGURATION.md) | Environment variables and runtime settings |
-| [PROVIDERS.md](PROVIDERS.md) | STT, LLM, and external provider setup |
-| [BOOKLET_PIPELINE.md](BOOKLET_PIPELINE.md) | Booklet generation pipeline (authoritative: workflow, coverage map, repair, failure behaviour) |
-| [BOOKLET_DESIGN.md](BOOKLET_DESIGN.md) | Booklet visual system (layout, theme, PDF/DOCX renderers) |
-| [DEPLOYMENT.md](DEPLOYMENT.md) | Deployment: cPanel, Windows, Mini App, health checks, smoke tests |
-| [BILLING.md](BILLING.md) | Coin wallet, pricing, and referral system |
-| [ADMIN.md](ADMIN.md) | Admin commands and moderation tools |
-| [DEVELOPMENT.md](DEVELOPMENT.md) | Local development workflow |
-| [TESTING.md](TESTING.md) | Running unit and integration tests |
-| [OPERATIONS.md](OPERATIONS.md) | Production operations and monitoring |
-| [SECURITY.md](SECURITY.md) | Security practices and data handling |
-| [TROUBLESHOOTING.md](TROUBLESHOOTING.md) | Common issues and fixes |
-| [CHANGELOG.md](CHANGELOG.md) | Release and change history |
-| [archive/](archive/) | Historical audits and superseded reports (not current source of truth) |
+| User workflows and supported features | [Features](FEATURES.md) |
+| Runtime components, entry points and data flow | [Architecture](../ARCHITECTURE.md) |
+| Telegram Mini App visual and interaction rules | [Mini App design](../miniapp/DESIGN.md) |
+| Booklet generation, budgets, verification and failure behavior | [Booklet pipeline](BOOKLET_PIPELINE.md) |
+| Booklet PDF/DOCX visual system | [Booklet design](BOOKLET_DESIGN.md) |
+| HTTP routes and payload contracts | [API contract](../API_CONTRACT.md) |
+| Tables, migrations and data integrity | [Database design](../DATABASE_DESIGN.md) |
+
+## Build and operate
+
+| Topic | Authoritative document |
+| --- | --- |
+| Environment variable inventory and configuration map | [`.env.example`](../.env.example) and [Configuration](CONFIGURATION.md) |
+| Provider routing, capabilities, quotas and fallback | [Providers](PROVIDERS.md) |
+| Install and first deployment | [Deployment](DEPLOYMENT.md) |
+| Backups, updates, monitoring, retention and sizing | [Operations](OPERATIONS.md) |
+| Admin commands, moderation and support | [Admin](ADMIN.md) |
+| Prices, credit ledger and payment flow | [Billing](BILLING.md) |
+| Security and privacy controls | [Security](SECURITY.md) |
+| Test and CI gates | [Testing](TESTING.md) |
+| Local development and code map | [Development](DEVELOPMENT.md) |
+| Symptom-based help | [Troubleshooting](TROUBLESHOOTING.md) |
+
+[Changelog](CHANGELOG.md) records implementation history. Historical audits
+and superseded guides are catalogued in [the archive](archive/README.md).

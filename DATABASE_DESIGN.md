@@ -1,38 +1,54 @@
 # Database Design
 
-SQLite (WAL, one writer, append-only money) is the only datastore. Every table
-below is created by a numbered file in `migrations/v3/`; the authoritative list
-of application tables is `APPLICATION_TABLES` in `gamas_bot/db_core.py`, and CI
-asserts that a fresh database applies every migration and leaves exactly that
-set.
+SQLite (WAL, one writer, append-only money) is the only datastore. Numbered
+files in `migrations/v3/` create and evolve the schema. `APPLICATION_TABLES` in
+`gamas_bot/db_core.py` is the exact inventory of application tables; CI checks
+that a fresh database has exactly this set after applying every migration. The
+separate `schema_migrations` table is migration bookkeeping and is not in that
+inventory.
 
-## 1. Core entities, reused as-is
+## 1. Application table inventory
 
-- Accounts and credit: `users`, `user_balances`, `balance_dirty`, `ledger`,
-  `holds`, `retired_holds`, `debit_allocations`, `hold_allocations`,
-  `billing_migrations`, `free_uses` (quiz gift only)
-- Commerce: `plans`, `payments`, `referrals`, `referral_rewards`
-- Library and study material: `library_items`, `library_file_blobs`,
-  `submissions`, `submission_artifacts`, `submission_binary_artifacts`,
-  `transcriptions`, `documents`, `jobs`
-- Review questions: `quiz_sessions`, `quiz_questions`, `quiz_answers`
-- Support, audit and operations: `support_tickets`, `support_messages`,
-  `support_ticket_seq`, `audit`, `broadcast_runs`
-- Historical, inert: `flashcard_decks`, `flashcards` (the feature is removed; the
-  rows are preserved for the users who already own them and counted as "other"
-  in the library)
+The table groups below cover `APPLICATION_TABLES` (historical compatibility
+tables are marked):
+
+- **Identity and credit:** `users`, `user_balances`, `balance_dirty`,
+  `balance_backfill_state`, `ledger`, `holds`, `retired_holds`,
+  `debit_allocations`, `hold_allocations`, `billing_migrations`, `free_uses`
+  (quiz gift only).
+- **Orders and referrals:** `plans`, `payments`, `referrals`,
+  `referral_rewards`.
+- **Submissions and library:** `submissions`, `transcriptions`, `documents`,
+  `library_items`, `library_file_blobs`, `submission_artifacts`,
+  `submission_binary_artifacts`, `study_packs`, `study_assets`.
+- **Learning and public Explore:** `quiz_sessions`, `quiz_questions`,
+  `quiz_answers`, `explore_questions`, `explore_impressions`,
+  `user_topic_preferences`, `reward_points_ledger`, `reward_redemptions`.
+- **Support and operations:** `support_tickets`, `support_messages`,
+  `support_ticket_seq`, `pending_gate_actions`, `learning_charges`, `audit`,
+  `broadcast_runs`, `runtime_metric_totals`, `speaker_names`,
+  `diarization_reference_turns`.
+- **Historical, inert compatibility tables:** `flashcard_decks` and `flashcards`.
+  The user-facing flashcard feature is retired; existing rows are preserved and
+  counted under the library's other/legacy content rather than offered as a
+  current workflow.
 
 ## 2. Study Packs (migration 037)
 
-- **`study_packs`** — one row per accepted source, `pack_id` primary key (never a
-  title), `user_id`, `title`, `source_type`, `status`
-  (`queued`/`processing`/`ready`/`failed`), `created_at`/`updated_at`/`deleted_at`.
-  A unique partial index guards the pack/source link, so replaying delivery
-  lands on the existing row.
-- **`study_assets`** — `pack_id`, `user_id`, `kind`
-  (`original_source`, `transcript`, `extracted_text`, `pdf`, `docx`, `quiz_html`),
-  `storage_path`, `mime_type`, `byte_size`, and a `source_kind`/`source_ref`
-  reference into the store that owns the bytes. Asset bytes are never duplicated.
+- **`study_packs`** — one row per accepted submission or document, `pack_id`
+  primary key (never a title), `user_id`, `title`, `source_type`, and the
+  `processing`/`ready`/`partial`/`failed` terminal state (`processing` while a
+  job is active; direct repository-created rows default to `ready`). It also
+  records `submission_id` or `document_id`, `source_item_id`, the source
+  filename, error metadata, timestamps and soft deletion. Partial unique indexes
+  on `(user_id, submission_id)` and `(user_id, document_id)` make job retries
+  idempotent.
+- **`study_assets`** — `pack_id`, `user_id`, `kind` (including `transcript`,
+  `pdf`, `docx`, `review_html` and `quiz_html`), `storage_path`, `mime_type`,
+  `byte_size`, and `source_kind`/`source_ref` identifying the existing byte/text
+  owner. Reference-backed assets do not duplicate artifact, transcript,
+  document-text or library-blob bytes; `original_source` is descriptive metadata
+  rather than a second upload copy.
 - **`reward_points_ledger`** — `entry_id`, `user_id`, `delta`, `reason`, `ref_id`,
   `created_at`.
 

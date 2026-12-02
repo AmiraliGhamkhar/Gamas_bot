@@ -23,7 +23,7 @@ otherwise `403 Forbidden`.
 | --- | --- |
 | `GET`/`HEAD /api/health` | `200 {"status": "ok"}` |
 | `GET`/`HEAD /api/v1/health` | `200 {"status": "ok"}` |
-| `GET`/`HEAD /api/v1/healthz` | `200 {"status": "ok", "db": "ok"}`; `503` when the database check fails (`{"status":"error","db":"down"}`) |
+| `GET`/`HEAD /api/v1/healthz` | `200 {"status": "ok", "db": "ok", "time": "<UTC ISO-8601>"}`; `503 {"status":"error","db":"down"}` when the database check fails |
 
 ## Account
 
@@ -48,6 +48,11 @@ otherwise `403 Forbidden`.
 | `GET /api/v1/library/{pack_id}/assets` | `{"assets": [...]}` |
 | `GET /api/v1/library/{pack_id}/download/{asset_id}` | binary stream, `Content-Disposition: attachment`, `Cache-Control: private, no-store` |
 | `GET /api/assets/{asset_id}/download` | the same stream for an asset the caller owns |
+
+A returned pack's `status` is `processing`, `ready`, `partial`, or `failed`;
+`processing` is in progress and the other values are terminal. Document ingestion
+can create a ready pack without a queued media job. A `source_type` is the
+stored source label, not a guarantee that a particular output asset exists.
 
 Downloads resolve the asset inside the caller's own pack, re-check the owning row
 of every reference (artifact/transcription/document blob) and refuse path escapes.

@@ -90,6 +90,13 @@ _LIMITS: tuple[Limit, ...] = (
         "Target chars for packing consecutive small topics/pages/slides into "
         "one request so typical sources finish in few parallel calls.",
     ),
+    Limit(
+        "note_repair_budget",
+        "REQUEST",
+        "note_repair_budget",
+        "config.DEFAULT_NOTE_REPAIR_BUDGET",
+        "Maximum bounded BOOKLET_REPAIR requests per booklet.",
+    ),
     # --- OUTPUT (what one model response may produce) ----------------------
     Limit(
         "note_max_output_tokens",
@@ -157,13 +164,6 @@ _LIMITS: tuple[Limit, ...] = (
         None,
         "notes.MAX_NOTE_CHUNKS",
         "Cap on concurrently scheduled section tasks; not a source-size cap.",
-    ),
-    Limit(
-        "MAX_REPAIR_ROUNDS",
-        "PACKING",
-        "note_max_repair_rounds",
-        "booklet.repair.MAX_REPAIR_ROUNDS",
-        "Hard safety limit on the number of verify/repair iterations.",
     ),
     # --- DELIVERY (artifacts to user / storage) ----------------------------
     Limit(

@@ -1,5 +1,11 @@
 # Booklet comprehensiveness — why sections read as summaries, and what changed
 
+> **Archived material — not current documentation.** This file records an earlier
+> checkout or deployment procedure. Commands, settings, module names and
+> behavior may be obsolete. Use the [current documentation index](../README.md)
+> and [current deployment guide](../DEPLOYMENT.md) for live instructions.
+
+
 Status: implemented on `arena/995e34c6-gamas-bot`. This note records the audit, the
 exact prompt/contract changes, the generation-side behaviour that was *not* changed,
 and the validation that was actually run. Everything below is repo state, not a plan.
@@ -149,9 +155,13 @@ python -m mypy gamas_bot/_prompt_block.py gamas_bot/booklet_outline.py \
 * **Longer booklets.** Removing the brevity cues legitimately increases output for
   dense sources. Cost is bounded by the existing packing/chunk budget, not by a new
   ratio; a very dense source can now take more output tokens per request than before.
-* **Repair rounds are still bounded** (`note_max_repair_attempts`, `MAX_REPAIR_ROUNDS`).
-  A section that is incomplete in many ways at once may exhaust the budget and be
-  reported rather than fully restored.
+* **Historical repair-round setting (superseded).** At the time of this report,
+  repair used `note_max_repair_attempts` / `MAX_REPAIR_ROUNDS`. The current
+  implementation removes those overlapping limits and uses only
+  `NOTE_REPAIR_BUDGET` (hard-capped at eight calls per booklet); see the active
+  [pipeline guide](../BOOKLET_PIPELINE.md#5-repair-budget-and-call-accounting).
+  A section with multiple defects still receives one targeted request, and
+  unresolved findings remain reported when the cap is reached.
 * **Declared dimensions still need source support.** `outline_to_plan` keeps only
   dimensions whose mapped field is non-empty; a dimension the outline declares but the
   source does not evidence is intentionally *not* forced into the request.

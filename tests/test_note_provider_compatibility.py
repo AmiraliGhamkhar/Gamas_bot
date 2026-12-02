@@ -98,9 +98,6 @@ def deployed_settings(**overrides):
     """The same effective settings without going through ``os.environ``."""
     base = {
         "note_providers": ("gemini", "openrouter"),
-        "note_provider": "",
-        "note_api_key": "",
-        "note_api_base_url": "",
         "gemini_api_key": "g-key",
         "gemini_model": GEMINI_MODEL,
         "openrouter_api_key": "o-key",
@@ -110,7 +107,6 @@ def deployed_settings(**overrides):
         "note_max_output_tokens": 32768,
         "gemini_thinking_level": "minimal",
         "note_ttfb_timeout": 0.0,
-        "note_hedge_after": 0.0,
     }
     base.update(overrides)
     return make_settings(**base)
@@ -215,31 +211,22 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(DEFAULT_NOTE_PROVIDERS, "avalai,gemini,openrouter")
         self.assertEqual(DEFAULT_NOTE_MAX_OUTPUT_TOKENS, 65536)
 
-    def test_no_legacy_openai_compatible_route_without_legacy_credentials(self):
-        settings = settings_from_env(NOTE_PROVIDER="openai_compatible")
+    def test_removed_generic_slot_is_ignored_and_does_not_add_a_route(self):
+        with self.assertLogs("gamas_bot.config", level="WARNING") as logs:
+            settings = settings_from_env(
+                NOTE_PROVIDER="avalai", NOTE_API_KEY="legacy-key",
+                NOTE_BASE_URL="https://api.avalai.ir/v1", NOTE_MODEL="legacy-model",
+            )
         self.assertEqual(tuple(r.slug for r in note_routes(settings)), ("gemini", "openrouter"))
-        self.assertEqual(settings.note_api_key, "")
-        settings = settings_from_env(NOTE_PROVIDER="gemini")
-        self.assertEqual(tuple(r.slug for r in note_routes(settings)), ("gemini", "openrouter"))
+        self.assertTrue(any("NOTE_API_KEY" in line for line in logs.output))
+        self.assertTrue(all("legacy-key" not in line for line in logs.output))
 
-    def test_legacy_slot_on_an_approved_host_is_never_duplicated(self):
-        """A preserved v2-era ``NOTE_BASE_URL`` pointing at an approved host is
-        admitted as that provider; a removed or unknown host is ignored."""
-        avalai = settings_from_env(
-            NOTE_API_KEY="legacy-key",
-            NOTE_BASE_URL="https://api.avalai.ir/v1",
+    def test_deduplicated_route_order_comes_only_from_note_providers(self):
+        inline = settings_from_env(
+            NOTE_PROVIDERS="gemini,avalai,openrouter",
+            AVALAI_API_KEY="a-key",
         )
-        # The legacy slot is classified as the avalai leg and appended to the
-        # declared chain, never duplicated.
-        self.assertEqual(
-            tuple(r.slug for r in note_routes(avalai)),
-            ("gemini", "avalai", "openrouter"),
-        )
-        self.assertEqual(note_routes(avalai)[1].api_key, "legacy-key")
-        # An explicitly declared legacy slug is the same leg, not a second one.
-        inline = settings_from_env(NOTE_PROVIDERS="gemini,avalai,openrouter")
-        self.assertEqual(inline.note_providers, ("gemini", "avalai", "openrouter"))
-        # A duplicate declaration cannot produce a second leg.
+        self.assertEqual(tuple(r.slug for r in note_routes(inline)), ("gemini", "avalai", "openrouter"))
         duplicated = settings_from_env(NOTE_PROVIDERS="gemini,openrouter,gemini")
         self.assertEqual(tuple(r.slug for r in note_routes(duplicated)), ("gemini", "openrouter"))
 
@@ -508,18 +495,16 @@ class FailoverRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(session.calls), 1)
         self.assertIn("/models/", session.calls[0]["url"])
 
-    async def test_openrouter_is_attempted_after_an_eligible_gemini_failure(self):
-        """A transient Gemini failure exhausts the bounded retry then fails over."""
+    async def test_ambiguous_server_failure_stops_before_fallback_to_avoid_duplicate(self):
+        """A 5xx may follow successful generation, so no retry/fallback is sent."""
         settings = deployed_settings()
         rejection = _Response(503, {"error": {"message": "temporarily unavailable"}})
-        session = _Session([rejection, rejection, openai_answer("openrouter-answer")])
-        with mock.patch("gamas_bot.llm.asyncio.sleep", new=_noop):
-            result = await complete(session, settings, system="S", user="U")
-        self.assertEqual(result, "openrouter-answer")
-        self.assertEqual(len(session.calls), llm.MAX_TRANSIENT_RETRIES + 2)
-        self.assertTrue(all("generativelanguage.googleapis.com" in c["url"] for c in session.calls[:-1]))
-        self.assertIn("openrouter.ai/api/v1/chat/completions", session.calls[-1]["url"])
-        self.assertEqual(session.calls[-1]["headers"]["Authorization"], "Bearer o-key")
+        session = _Session([rejection, openai_answer("must-not-be-used")])
+        with self.assertRaises(llm.LLMTransientError) as caught:
+            await complete(session, settings, system="S", user="U")
+        self.assertTrue(caught.exception.may_have_completed)
+        self.assertEqual(len(session.calls), 1)
+        self.assertIn("generativelanguage.googleapis.com", session.calls[0]["url"])
 
     async def test_permanent_400_is_not_retried_on_the_same_provider(self):
         settings = deployed_settings()

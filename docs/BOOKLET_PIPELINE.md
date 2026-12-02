@@ -29,7 +29,7 @@ Normalization                  (document_model.normalize_source_text)
   ↓
 Global Outline                 (booklet.outline — the authoritative planning artifact)
   ↓
-Coverage Map                   (booklet.outline.build_coverage_map — planned section → source interval)
+Canonical ContentPlan coverage (booklet.coverage — plan source ranges)
   ↓
 Semantic Units                 (semantic_segments.build_semantic_topics — exact source ranges)
   ↓
@@ -57,7 +57,7 @@ source → truncate → LLM          ✗ forbidden
 ```
 source → full canonical document
       → global planning
-      → complete coverage map
+      → canonical ContentPlan source ranges
       → provider-safe chunks
       → process every chunk
       → merge
@@ -106,64 +106,39 @@ is not shortened.
 records block ids, so every later stage can point at an exact interval of the
 canonical text.
 
-### 2.4 Global Outline — an explicit, authoritative stage
+### 2.4 Global Outline — the source of the canonical plan
 
-`gamas_bot/booklet/outline.py` generates a **Global Outline** over the exact
-source ranges. It is enabled with `NOTE_LLM_PLANNER=true`.
+`gamas_bot/booklet/outline.py` generates a Global Outline directly from exact
+normalized source units before section generation whenever an eligible
+note-provider route is configured. No preliminary `ContentPlan` is built or
+passed as an outline seed. The provider outline is a transient, strict response:
+it may reference only known source units, must cover every unit exactly once
+and in order, and cannot replace source evidence. Without an eligible route,
+or when generation/validation fails, the deterministic fallback is built from
+the normalized source using the same `ContentPlan` schema.
 
-The outline is a *planning artifact*, never source evidence:
+The outline generator immediately materializes and validates one
+`ContentPlan`. The plan itself preserves the outline's section ordering,
+chapter identity/title and hierarchy, source block/range references, expected
+content, required concepts and numeric details, coverage requirements, and
+section dependencies. Source-grounded signals enrich the plan without dropping
+outline-declared requirements. There is no separately persisted outline plan,
+coverage-map object, or serialized outline metadata.
 
-* it may only reference source units that exist;
-* `validate_outline()` rejects missing, duplicated, reordered or invented
-  source-unit references;
-* it must cover every source unit **exactly once, in order**;
-* it must not invent source content.
+Only after outline generation or validation fails (or no planner route is
+configured) is a deterministic source-derived `ContentPlan` built and validated
+as the single fallback. Generation does not make another LLM planning request
+or silently re-plan later. Resume
+checkpoints retain the exact validated plan; a resumed plan is checked against
+the current normalized source before any generation call.
 
-The outline is generated **before any section request**. A malformed or failed
-outline is never silently replaced with a different plan — the job fails
-explicitly.
-
-The outline is the **authoritative structural plan** for generation. After it
-is validated, `booklet.planning.outline_to_plan()` derives the canonical
-`ContentPlan` from it: every outline chapter/topic becomes a `PlanTopic`, with
-its `source_ranges`, `description`, `critical_terms` (from `key_terms`),
-`important_numbers`, `depends_on` (from `dependencies`) and chapter grouping
-(`parent_id`) taken from the outline. `build_semantic_topics`, section writing,
-verification and synthesis all consume that outline-derived plan, so the
-outline — not the deterministic plan that only seeded outline generation —
-controls section boundaries, topics, expected content, terminology, important
-details, topic dependencies and source references. Source coverage is
-preserved exactly: each source block appears once, in order, under the outline
-topic that references its source unit. Source-grounded signals are reused for
-`important_facts` and `required_dimensions` so a dimension is only required
-when the field it maps to is non-empty (a formula/definition dimension is only
-required when the source actually contains that fact). An incomplete or
-inconsistent outline is rejected by `ContentPlan.validate()` before generation.
-
-The outline is recorded in the plan metadata under the `global_outline` key,
-together with the ordered source-unit intervals. `gamas_bot/booklet/outline.py`
-turns that into two explicit artifacts:
-
-**`OutlinePlan`** — one `OutlineEntry` per planned section:
-
-| Field | Meaning |
-| --- | --- |
-| `section_id` | stable identifier of the planned section |
-| `title` | the section title |
-| `topic` | the topic the section must cover |
-| `source_start` / `source_end` | the canonical source interval it owns |
-| `key_concepts` | concepts the section must explain |
-| `dependencies` | ids of sections whose content this section builds on |
-| `expected_content` | the content the section is expected to contain |
-| `required_dimensions` | pedagogical dimensions required by the source |
-| `important_numbers` | numeric facts that must survive into the section |
-| `chapter_id` | the chapter this section belongs to |
-
-**`CoverageMap`** — the planned-section → canonical-source map. Its union must
-equal `[0, N]`; `CoverageMap.assert_complete()` raises `SourceCoverageError`
-otherwise.
-
-> **Tracing note.** `pipeline.generate()` re-derives the deterministic plan via `plan_from_document()` for its trace and Coverage Map stage. So `trace.plan_topics` reflects the deterministic plan's topic count, and `trace.global_outline_generated` checks that deterministic plan's metadata (`"global_outline"` key) — it is not, by itself, proof that the outline ran during generation. The outline-derived plan is authoritative inside `_structure_booklet` (section generation), while `generate()` uses the deterministic plan for trace/coverage-map bookkeeping.
+`ContentPlan.validate(document)` runs before section generation. Semantic unit
+construction, provider chunking, section writing, synthesis, coverage,
+verification, and reporting all receive or project from that same plan. The
+pipeline trace records both the canonical plan payload and a stable
+`canonical_plan_id` so the exact artifact that drove a run is available for
+reporting. Coverage checks consume the plan's own source ranges
+and require their union to equal `[0, N]`.
 
 ### 2.5 Semantic Units
 
@@ -177,12 +152,20 @@ A unit that is too large for one request is split deterministically at
 paragraph and sentence boundaries (`notes.MAX_CONTEXT_SPLITS`). Splitting
 never removes text: the parts together still cover the parent range exactly.
 
-The per-request character budget is `notes.effective_chunk_chars(settings)`,
-which is the **smaller** of:
+`gamas_bot.llm.ChunkBudget` is the authoritative request budget. It selects the
+tightest configured provider route and derives remaining input tokens after
+subtracting system prompt, provider request framing, response schema, reserved
+task output, and the configured safety margin. Its character ceiling is derived
+from those remaining tokens and may be lowered by the optional `NOTE_CHUNK_CHARS`
+operator ceiling. `NOTE_PACK_TARGET_CHARS` affects only consecutive-unit packing
+and is always clamped to the same safe ceiling.
 
-* `NOTE_CHUNK_CHARS` (the configured ceiling), and
-* the provider's actual input budget after subtracting the system prompt, the
-  response schema and the reserved context.
+The fitter checks the complete rendered user message—including topic metadata,
+headers, and chunk framing—against the remaining input tokens. The generation
+boundary repeats this check immediately before dispatch. If a request does not
+fit, the source range is split; canonical source text is never truncated. Budget
+logs include provider/capability source and token accounting, but no prompt or
+source content.
 
 ### 2.7 Section Generation
 
@@ -239,7 +222,8 @@ any scale.
 ### 2.10 Targeted Repair
 
 `gamas_bot/booklet/verification.py` verifies the merged booklet and repairs
-every actionable node it identifies. See [§5](#5-repair).
+only the identified section/topic targets allowed by the bounded call budget.
+See [§5](#5-repair-budget-and-call-accounting).
 
 ### 2.11 Final Verification
 
@@ -362,6 +346,66 @@ Rules that make the dimensions trustworthy:
   beside the existing range answer. The delivery decision is unchanged: the
   dimensions add traceability without relaxing or duplicating a gate.
 
+### 3.2.1 End-to-end lineage
+
+`PipelineTrace.lineage_events` joins the existing provenance rather than
+creating another content model. Events identify canonical/normalized source
+units, outline and plan topics, semantic units, exact generation-chunk
+boundaries, model requests/responses, generated-section IDs, merge, verification
+and final readiness.
+They carry stable IDs, source ranges, block references, statuses and short
+reason codes only. `PipelineTrace.final_coverage_report` reports range
+coverage, planned and represented topics, omitted topic IDs, final
+source-to-section lineage, safe verification issue codes/references, repair
+attempt outcomes, and the independent completeness report. Each final section
+row links its stable section ID to its outline-entry IDs, canonical plan-topic
+IDs and source ranges/block references (including outline entries coalesced over
+a shared source block). A source-related topic list remains separate from the
+explicit topic the section claims to satisfy.
+
+The section checkpoint stores the content-free event list in its versioned
+payload so a resumed generation retains its history. Its existing plan and
+validated completed-section cache remain resume data and should stay in the
+caller-owned trusted checkpoint store; the lineage-event metadata adds no source
+text, prompts, raw model responses or API credentials. Structured telemetry
+remains the operational counter source. Split/retried, failed,
+deterministic-fallback and repaired units are represented as statuses, while
+topics with no final section are explicitly marked omitted.
+
+---
+
+### 3.3 Verification responsibilities and acceptance
+
+The pipeline keeps four related questions explicit rather than treating one
+score as a proxy for the others:
+
+* **Source coverage**: `booklet.coverage` validates the recorded source ranges
+  and `require_full_coverage` raises on missing source intervals.
+* **Semantic completeness**: `booklet.completeness` reports planned topics,
+  concepts, required dimensions, prerequisites, and important detail omissions.
+* **Structural validity**: `booklet.gate.structurally_valid_booklet` checks
+  renderable shape; `booklet.verification` also reports local structural
+  defects such as duplicate content, invalid table shape, and broken references.
+* **Content correctness**: `booklet.verification` checks source-backed values,
+  terms, claims, tables, and semantic contradictions. Ambiguous semantic
+  findings remain distinct from deterministic signal checks.
+
+The structured `VerificationAnswer` exposes these axes under
+`verification_dimensions`: processing/provenance coverage, semantic and detail
+completeness, structural validity, and content correctness. The older
+`VerificationReport.coverage_score` is only a verifier-local diagnostic ratio;
+it is not a substitute for the source-range or semantic-completeness reports.
+The sentence-overlap helpers in `notes.py` remain compatibility diagnostics
+for older callers and are not part of the live repair decision.
+
+`verify_booklet` is the single read-only canonical verifier;
+`verify_and_repair` is the single owner of targeted repair. It groups findings
+by affected section/topic, requests only those nodes, preserves source ordering,
+rejects candidates that introduce errors or fail to improve the target, and
+runs verification again on any changed result before returning it. The notes
+repair-document builders remain compatibility/recovery utilities for the
+legacy notes quality gate, not a parallel booklet verification loop.
+
 ---
 
 ## 4. The limit taxonomy
@@ -392,8 +436,9 @@ classify_limit("office_max_chars")        # "DELIVERY"
 | `canonical_source` | SOURCE | `notes.is_usable_transcript` — **no character cap** |
 | `note_context_tokens` | REQUEST | `config.DEFAULT_NOTE_CONTEXT_TOKENS` |
 | `note_chunk_chars` | REQUEST | `config.DEFAULT_NOTE_CHUNK_CHARS` |
-| `effective_chunk_chars` | REQUEST | `notes.effective_chunk_chars` — the real per-request cap |
+| `effective_chunk_chars` | REQUEST | compatibility view of the derived `ChunkBudget` ceiling |
 | `note_pack_target_chars` | REQUEST | `config.DEFAULT_NOTE_PACK_TARGET_CHARS` |
+| `note_repair_budget` | REQUEST | `config.DEFAULT_NOTE_REPAIR_BUDGET` |
 | `note_max_output_tokens` | OUTPUT | `config.DEFAULT_NOTE_MAX_OUTPUT_TOKENS` |
 | `note_compile_max_output_tokens` | OUTPUT | `config` |
 | `note_repair_max_output_tokens` | OUTPUT | `config` |
@@ -403,7 +448,6 @@ classify_limit("office_max_chars")        # "DELIVERY"
 | `EDIT_MESSAGE_RESERVE_CHARS` | PACKING | `notes.EDIT_MESSAGE_RESERVE_CHARS` |
 | `MAX_CONTEXT_SPLITS` | PACKING | `notes.MAX_CONTEXT_SPLITS` |
 | `MAX_NOTE_CHUNKS` | PACKING | `notes.MAX_NOTE_CHUNKS` |
-| `MAX_REPAIR_ROUNDS` | PACKING | `booklet.repair.MAX_REPAIR_ROUNDS` |
 | `raw_fallback_file_chars` | DELIVERY | `config` |
 | `raw_fallback_max_files` | DELIVERY | `config` |
 | `office_max_chars` | DELIVERY | `config` |
@@ -414,47 +458,41 @@ The full list with owners and purposes is `gamas_bot.booklet.limits.all_limits()
 
 ---
 
-## 5. Repair
+## 5. Repair budget and call accounting
 
-The repair loop is:
+The canonical flow is one deterministic verification, at most one bounded
+repair batch, then verification of any changed artifact. It never starts a
+second repair round. Each selected section/topic is attempted at most once, so
+accepted sections are not repeatedly rewritten. Failed or rejected repairs
+leave the original section untouched; the remaining defects stay visible in
+the final report.
 
-```
-generate → verify → find gaps → repair gaps → verify again → repeat
-```
+`NOTE_REPAIR_BUDGET` is the only repair-budget setting (default `4`, range
+`0..8`; `0` disables provider repair calls). The effective budget is the
+smaller of that ceiling and `ceil(max(section_count, planned_topic_count) / 2)`.
+This gives small booklets a modest allowance while scaling up only to the fixed
+hard maximum of eight calls. A repair request that fails or returns an invalid
+candidate still consumes one call. Multiple findings in the same node share
+one call. When the allowance is exhausted, later targets are left unchanged.
 
-Each round is one verify/repair/verify cycle
-(`booklet.verification.verify_and_repair`). A repair pass already visits
-**every** identified node once, so a round never handles only the first few
-gaps.
+`VerificationReport.verification_calls` and `.repair_calls` account for
+`BOOKLET_VERIFY` and `BOOKLET_REPAIR` provider requests separately. The report
+also carries the original effective budget and attempted targets, so invoking
+the compatibility entry point again cannot reset the per-booklet allowance or
+retry an already-attempted node. Deterministic verification passes do not count
+as provider calls. Semantic verification has its own small fixed ceiling; it
+is not part of the repair budget.
 
-Two bounded knobs control it:
+`NOTE_COMPLETENESS_FILL=true` (the default) permits source-coverage repair in
+direct mode; it does not increase the call budget. Strict mode also allows
+repairs when `NOTE_QUALITY_GATE=repair`. `warn` disables provider verification
+and repair calls, not deterministic checks. `booklet.repair.iterative_repair`
+remains a compatibility entry point to the same canonical flow; source-range
+coverage assertions are separate from the provider-call budget.
 
-* `MAX_REPAIR_ROUNDS` = `8` (`booklet.repair`) is the hard safety cap on
-  verify/repair iterations.
-* `NOTE_MAX_REPAIR_ROUNDS` (`config.DEFAULT_NOTE_MAX_REPAIR_ROUNDS`, default
-  `1`) is the operator budget forwarded to `verify_and_repair`. At the default
-  `1` the pipeline runs the historical single pass; a value above `1` allows
-  up to that many rounds, hard-capped by `MAX_REPAIR_ROUNDS`.
-
-A separate public helper, `booklet.repair.iterative_repair`, runs its own
-bounded loop (default `DEFAULT_REPAIR_ROUNDS = 4`) and additionally enforces
-`require_full_coverage`. It is exposed for callers that want the full
-verify→repair→verify loop with a final coverage assertion, but it is **not**
-the default `generate()` path — `generate()` uses `verify_and_repair` directly.
-
-The loop stops early when the verification report no longer holds an actionable
-gap. Actionable codes are `_REPAIRABLE` in `booklet.verification`:
-
-```
-number_mismatch, unit_mismatch, date_mismatch, unsupported_term,
-unsupported_claim, unsupported_table, semantic_contradiction,
-missing_number, missing_date, missing_term, missing_topic,
-missing_source_block, missing_dimension
-```
-
-**If the final result still has gaps, the pipeline fails explicitly.** The
-Final Coverage Verification stage raises `SourceCoverageError`; an apparently
-complete booklet that dropped part of the source is never delivered.
+The final verifier always rechecks changed content before returning it. If a
+repair fails, safe generated content is preserved and residual omissions are
+reported rather than triggering repeated rewrites or an unbounded loop.
 
 ---
 
@@ -542,16 +580,32 @@ as complete.
 
 ---
 
-## 9. Failure behaviour
+## 9. Failure behaviour and recovery policy
 
-| Failure | Behaviour |
+Fallbacks are stage-local and have one rule: only a known provider/transport
+failure or a validated response failure may select that stage's documented
+recovery. `LLMError`, timeouts, and connection failures are recoverable;
+programming errors, cancellation, and unknown exceptions propagate. They are
+never converted into source-only output. Response-shape/domain validation is
+handled at the boundary that owns that schema.
+
+| Stage / failure | Recovery and acceptance status |
 | --- | --- |
-| A provider request fails | the section falls back deterministically (if enabled) and the failure is recorded in `failed_sections`; otherwise the job fails with `SectionGenerationError`. |
-| The Global Outline is malformed | the job fails explicitly; a different plan is never substituted. |
-| A source range is missing from the generated booklet | the Final Coverage Verification stage raises `SourceCoverageError`. |
-| The merged booklet has no safe renderable draft | the whole-source fallback is used and a `source_only_fallback` issue is recorded. |
-| The editorial compile does not fit | the deterministic merge is delivered unchanged; the compile is optional. |
-| The repair loop is exhausted | the final verification decides; a remaining gap fails explicitly. |
+| Global Outline unavailable, timed out, or invalid | Build and validate one deterministic source-derived `ContentPlan` before generation. The plan's `planner` and lineage event identify the fallback; no later stage re-plans. |
+| Section provider failure or invalid response | If deterministic fallback is enabled, copy the exact owned source range, record `failed_sections`, and mark `RECOVERED`. Otherwise raise `SectionGenerationError`; its checkpoint and `partial_notes` retain completed valid sections, but the partial artifact is never accepted as complete. |
+| Deterministic merge failure | Propagate the failure with the section checkpoint available for diagnosis/resume. Do not replace a missing merge with an empty booklet. |
+| Editorial/compile provider failure, invalid edit, or overflow | Retain the deterministic merged baseline. A rejected/failed attempted edit is marked `RECOVERED`; no repeated whole-booklet request is started. |
+| Verification provider failure | Keep the deterministic findings; an unverified semantic claim remains unverified and cannot turn the report into a pass. |
+| Repair failure or exhausted budget | Reject the proposed edit, retain unrelated/valid sections, record the attempt and budget state, and return the residual findings. Each target is attempted at most once. |
+| Source range missing or malformed | Final coverage validation raises; no fallback may claim full range coverage without an exact partition. |
+| Office map fails after partial completion | Preserve completed generated sections alongside verbatim source fallback, mark `RECOVERED`, attach failed ranges, and clear partial range claims. |
+| DOCX/PDF output fails | Typst may fall back to ReportLab for PDF. If the active renderer and its safe alternative fail, propagate the output error; never report an artifact as generated. |
+
+`VERIFIED`/`REPAIRED` plus a passing report are accepted output. `DEGRADED`
+and `RECOVERED`, a failed report, or an exception are visibly non-success
+outcomes. Callers must not infer success from the presence of a renderable
+`StructuredNotes` object alone; check `quality_state`, `verification_report`,
+and the Office adapter's fallback flag.
 
 ---
 
@@ -566,14 +620,14 @@ gamas_bot/booklet/
   models.py            the booklet data model (canonical)
   merge.py             the deterministic merge (canonical)
   gate.py              the evidence gate and final acceptance (canonical)
-  fallback.py          the deterministic fallback (canonical)
-  outline.py           Global Outline: LLM generation, validation, OutlinePlan,
-                       CoverageMap (canonical)
+  fallback.py          source-preserving deterministic recovery artifact
+  failure_policy.py    shared recoverable provider/transport error classes
+  outline.py           Global Outline generation + strict validation into ContentPlan
   pipeline.py          generate() -- generation orchestration entry point;
                        finalize() -- the single render-boundary finalization
                        entry point (normalization + final acceptance)
-  planning.py          extractive content planning + outline_to_plan
-  repair.py            repair constants + bounded iterative repair
+  planning.py          deterministic source-derived ContentPlan fallback
+  repair.py            compatibility wrapper + source-range assertion
   synthesis.py         bounded edit-only editorial synthesis
   telemetry.py         failure-safe job-local counters
   verification.py      deterministic verification + bounded node repair +
@@ -635,7 +689,7 @@ python -m pytest tests/test_booklet_coverage_invariant.py \
 | Area | Test |
 | --- | --- |
 | The pure invariant | `TestCoverageInvariant` |
-| The Global Outline and the Coverage Map | `TestOutlineCoverageMap` |
+| Canonical plan range coverage | `test_canonical_plan_ranges_are_the_coverage_map` |
 | The Global Outline is the authoritative generation plan | `tests/test_outline_authoritative.py` |
 | Content-loss prevention across the pipeline | `tests/test_content_loss_prevention.py` |
 | No summarisation: prompt contract, writer obligations, controlled units | `tests/test_booklet_comprehensiveness.py` |

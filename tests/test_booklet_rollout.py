@@ -56,9 +56,9 @@ def test_scripted_generation_and_synthesis_preserve_fixture_key():
 def test_absent_env_enables_bounded_coverage_repair_but_not_optional_stages(tmp_path):
     with patch.dict(os.environ, {}, clear=True):
         settings = from_env(env_file=str(tmp_path / "missing.env"))
-    assert not settings.note_compile and settings.note_llm_planner
+    assert not settings.note_compile
     assert settings.note_completeness_fill
-    assert settings.note_enable_deterministic_fallback and settings.note_max_repair_attempts == -1
+    assert settings.note_enable_deterministic_fallback and settings.note_repair_budget == 4
     assert not settings.note_configured and note_routes(settings) == ()
     diagnostics = check_diagnostics(settings)
     assert diagnostics  # missing required deployment config is diagnosed, not used

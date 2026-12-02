@@ -492,10 +492,6 @@ def make_settings(**overrides) -> Settings:
         max_stt_response_bytes=64 * 1024 * 1024,
         stt_status_long_poll=25.0,
         note_providers=("avalai", "gemini", "openrouter"),
-        note_provider="",
-        note_api_key="",
-        note_api_base_url="",
-        note_model="",
         openrouter_api_key="",
         openrouter_base_url="https://openrouter.ai/api/v1",
         openrouter_model=DEFAULT_OPENROUTER_MODEL,
@@ -536,9 +532,8 @@ def make_settings(**overrides) -> Settings:
         note_openrouter_throughput=False,
         note_structured_output=False,
         note_progressive_booklet=False,
-        # Most isolated provider doubles model section-writing only; outline
-        # integration and production defaults have dedicated tests.
-        note_llm_planner=False,
+        # Most isolated provider doubles have no note-provider credentials,
+        # so canonical outline planning uses the deterministic fallback.
         # CR-4: offline tests keep a fixed LLM request count; the coverage-gap
         # fill pass is exercised explicitly by tests that opt in.
         note_completeness_fill=False,
@@ -546,7 +541,6 @@ def make_settings(**overrides) -> Settings:
         # (60 s first-byte guard, 20k packing target) are covered by tests that
         # build settings from the environment instead of this fixture.
         note_ttfb_timeout=0.0,
-        note_hedge_after=0.0,
         note_pack_target_chars=0,
         note_compile_provider="",
         raw_text_profile="plain",

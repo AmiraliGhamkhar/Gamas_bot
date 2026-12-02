@@ -39,6 +39,16 @@ def _wire_reply(text, *, exact=False):
     return _FakeResponse(200, payload)
 
 
+async def _outline_provider(_session, _settings, *, user, **_kwargs):
+    units = json.loads(user)["source_units"]
+    return {"title": "Plants", "chapters": [{"id": "c1", "title": "Plants", "topics": [
+        {"id": f"t{i}", "title": "Plants", "description": "Source-backed plant material.",
+         "source_unit_ids": [unit["id"]], "required_dimensions": [], "key_terms": [],
+         "important_numbers": [], "dependencies": []}
+        for i, unit in enumerate(units)
+    ]}]}
+
+
 def _make_source(path: Path, kind: str) -> None:
     if kind == "txt":
         path.write_text("\n".join(CONTENT), encoding="utf-8")
@@ -76,8 +86,9 @@ def test_extracted_file_reaches_verified_office_booklet_and_real_renderers(kind,
     session = FakeSession([json.dumps(payload)])
     settings = make_settings(db_path=tmp_path / "usage.sqlite", avalai_api_key="fake-key", note_compile=False,
                              note_strict_grounding=strict)
-    booklet, fallback = asyncio.run(generate_full_booklet(chunks, title="Plants", settings=settings,
-                                                        session=session, source_type=kind))
+    with patch("gamas_bot.booklet.outline.complete_json", side_effect=_outline_provider):
+        booklet, fallback = asyncio.run(generate_full_booklet(chunks, title="Plants", settings=settings,
+                                                            session=session, source_type=kind))
     assert not fallback
     assert booklet.verification_report is not None and booklet.verification_report.passed
     assert len(session.calls) == 1 and CONTENT[0] in str(session.calls[0]["json"])
@@ -102,6 +113,17 @@ def test_editor_runs_before_bounded_repair_and_incomplete_artifact_is_retained(t
     activity = []
 
     async def provider(_session, _settings, *, task, user, **_kwargs):
+        if task == "BOOKLET_PLAN":
+            units = json.loads(user)["source_units"]
+            ids = [unit["id"] for unit in units]
+            groups = [ids[index:index + 2] for index in range(0, len(ids), 2)]
+            return {"title": "نمونه", "chapters": [{"id": "c1", "title": "نمونه", "topics": [
+                {"id": f"t{index + 1}", "title": f"موضوع {index + 1}",
+                 "description": f"محتوای موضوع {index + 1}", "source_unit_ids": group,
+                 "required_dimensions": [], "key_terms": [], "important_numbers": [],
+                 "dependencies": [f"t{index}"] if index else []}
+                for index, group in enumerate(groups)
+            ]}]}
         activity.append(task)
         if task == "BOOKLET_GENERATION":
             text = incomplete if activity.count(task) == 1 else other
@@ -115,7 +137,8 @@ def test_editor_runs_before_bounded_repair_and_incomplete_artifact_is_retained(t
 
     settings = make_settings(db_path=tmp_path / "usage.sqlite", avalai_api_key="fake-key", note_compile=True,
                              note_strict_grounding=True)
-    with patch.object(n, "complete_json", provider), patch.object(n, "COMPILE_MIN_NOTES_CHARS", 0):
+    with patch("gamas_bot.booklet_outline.complete_json", side_effect=provider), \
+         patch.object(n, "complete_json", provider), patch.object(n, "COMPILE_MIN_NOTES_CHARS", 0):
         result = asyncio.run(n.structure_document(source, settings, object()))
     assert activity == ["BOOKLET_GENERATION", "BOOKLET_GENERATION", "BOOKLET_COMPILE", "BOOKLET_REPAIR"]
     assert result.verification_report is not None and not result.verification_report.passed
@@ -127,7 +150,9 @@ def test_editor_runs_before_bounded_repair_and_incomplete_artifact_is_retained(t
 def test_attempt_telemetry_has_stage_retry_exact_counts_estimates_and_no_content(tmp_path, caplog):
     settings = make_settings(db_path=tmp_path / "usage.sqlite", note_providers=("avalai", "openrouter"),
                              avalai_api_key="very-private-key", openrouter_api_key="second-private-key")
-    session = FakeSession([_FakeResponse(503, {"error": {"message": "unavailable"}}), _wire_reply("{}", exact=True)])
+    # A rate-limit response is known not to have completed a generation, so
+    # failover is safe; 5xx responses are intentionally treated as ambiguous.
+    session = FakeSession([_FakeResponse(429, {"error": {"message": "rate limited"}}), _wire_reply("{}", exact=True)])
     with caplog.at_level(logging.INFO, logger="gamas_bot.llm"), patch.object(llm, "_retry_delay_seconds", return_value=0):
         assert asyncio.run(llm.complete_json(session, settings, task="BOOKLET_VERIFY",
                                              system="PRIVATE INSTRUCTIONS", user="PRIVATE CONTENT")) == {}
@@ -138,7 +163,7 @@ def test_attempt_telemetry_has_stage_retry_exact_counts_estimates_and_no_content
     assert len(records) == 4
     assert "stage=BOOKLET_VERIFY" in records[0] and "provider=avalai" in records[0] and "retries=0" in records[0]
     assert "error=LLMTransientError" in records[0] and "estimated_input_tokens=None" not in records[0]
-    assert "retries=1" in records[1] and "error=none input_tokens=123 output_tokens=45" in records[1]
+    assert "retries=0" in records[1] and "error=none input_tokens=123 output_tokens=45" in records[1]
     assert "stage=BOOKLET_REPAIR" in records[2] and "error=LLMResponseError" in records[2]
     assert "estimated_output_tokens=None" not in records[2]
     assert "provider=openrouter" in records[3] and "retries=0" in records[3]

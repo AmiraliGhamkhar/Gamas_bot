@@ -1,56 +1,28 @@
 # Development
 
-One Telethon client, bounded asyncio work, SQLite in WAL mode, PyAV for media.
-No broker, web framework, external database or system Office/media binary.
-
-## Flows
-
-```text
-audio/video → admission + hold → queue → media → STT → transcript stored + charge settled
-            → optional grounded notes + artifacts → results screen → user downloads → library
-PDF/DOCX/PPTX → owner-scoped extraction → SQLite text cache → notes/exports
-text/CSV/MD → private Office draft → bounded build → Word/Excel/PPT/PDF
-wallet → order + receipt → admin review → transactional credit
-```
+See [Architecture](../ARCHITECTURE.md) for runtime boundaries and data flow.
+This guide focuses on the code map, local development conventions and maintainer
+workflows.
 
 ## Code map (`gamas_bot/`)
 
 | Area | Modules |
 | --- | --- |
 | Startup/config | `__main__`, `config`, `launcher`, `instance_lock`, `logging_config` |
-| Telegram workflows | `bot`, `bot_ui`, `bot_jobs`, `bot_documents`, `bot_learning`, `bot_wallet`, `bot_support`, `bot_admin` |
+| Telegram workflows | `bot`, `bot_ui`, `bot_jobs`, `bot_documents`, `bot_learning`, `bot_wallet`, `bot_support`, `bot_admin`, `bot_referrals` |
 | Contracts/routing | `protocols`, `bot_deps`, `routing`, `conversation_state`, `intake` |
 | Queue/transfers | `jobs`, `capacity`, `progress`, `telegram_transfer`, `telegram_text` |
-| Media/providers | `media`, `media_worker`, `presentations`, `stt`, `llm`, `llm_profiles`, `http_util` |
-| Notes/documents | `transcript`, `notes`, `notes_evidence`, `doc_extract`, `office*`, `docx_export`, `notes_pdf`, `pdf_export`, `pdf_common`, `review_sheet*` |
-| Storage/billing | `db` facade, `db_*` facets, `billing`, `subscription`, `learning`, `referrals` |
+| Media/providers | `media`, `media_worker`, `presentations`, `stt`, `llm`, `llm_profiles`, `llm_quota`, `http_util` |
+| Document and booklet | `doc_extract`, `document_model`, `semantic_segments`, `booklet/`, `notes`, `notes_evidence`, `transcript` |
+| Rendering/Office | `document/`, `docx_export`, `notes_pdf`, `notes_typst`, `pdf_export`, `pdf_common`, `office`, `office_ai`, `office_notes`, `review_sheet`, `review_sheet_html`, `learning_html` |
+| Persistence/billing | `db` facade, `db_core`, `db_*` repositories, `billing`, `subscription`, `learning`, `referrals`, `rewards`, `study_storage` |
+| Web delivery | `passenger_wsgi.py`, `webapp_api`, `telegram_auth`, `miniapp/` (React/TypeScript/Vite) |
 
-## Invariants to preserve
+## Maintainer invariants
 
-- **One instance per token/session.** Keep locking and exit codes (`2`
-  misconfigured, `3` already running).
-- **Bounded everything.** Admission caps, queues, uploads, extracted text,
-  provider bodies, timeouts and outputs. Overflow is refused, never truncated.
-  Release stage slots in `finally`, never hold one slot while waiting on another.
-- **Never block the event loop.** File/image/document work goes through
-  `fileio.run_file_io` or bounded threads; media runs in bounded child processes
-  with a fixed argv, no shell.
-- **Serialized writes.** `BEGIN IMMEDIATE` for writes; reporting uses the
-  read-only connection and must never mutate state.
-- **Orderly shutdown.** Stop intake, reject queued work, join active work, then
-  close SQLite. Recovery runs only after the instance lock is held.
-- **Secrets only from env/`.env`.** Redact errors; logs carry metadata, never keys,
-  prompts, transcripts or receipts.
-- **Billing is append-only.** Credit is integer seconds with lot-aware
-  allocations; refunds create new lots; receipts never grant credit.
-- **Persian text stays in logical Unicode order.** Preserve numbers, units and
-  ZWNJ; display normalization is idempotent and never applied to stored content.
-- **Documents come from validated models.** `StructuredNotes.from_payload`
-  rejects empty/invalid structure before booklet rendering. Final PDF bytes are
-  parsed in strict mode and must contain at least one page; DOCX must be a valid
-  ZIP package with its required document parts. Only validated bytes are
-  persisted/advertised. Format failures are recorded as partial output and do
-  not erase the retained transcript or a successful alternate format.
+The canonical engineering and security rules are in the repository-root
+[Maintainer guide](../AGENTS.md). Keep those rules in one place; this document
+maintains the code map, migrations, development conventions and tooling.
 
 ## Dependencies
 

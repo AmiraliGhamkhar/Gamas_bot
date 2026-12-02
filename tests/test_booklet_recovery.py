@@ -199,6 +199,72 @@ class FallbackAndCompileTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(notes.verification_report.passed)
         self.assertFalse(any(section.all_tables for section in notes.sections))
 
+    async def test_fatal_programming_error_is_not_hidden_and_valid_siblings_are_checkpointed(self):
+        source_text = "# First\nA valid source-backed passage.\n\n# Second\nTrigger the programming failure."
+        saved = []
+
+        async def fake_piece(_session, _settings, source, unit, **kwargs):
+            body = source.body(unit)
+            if "programming failure" in body:
+                raise RuntimeError("synthetic implementation bug")
+            text = body.split("\n", 1)[-1].strip()
+            result = StructuredNotes(
+                title="Lesson", input_ranges=(unit.source_range,),
+                sections=(NoteSection(heading="First", paragraphs=(text,)),),
+            )
+            writer = kwargs.get("writer")
+            if writer is not None:
+                writer.checkpoint.completed[(unit.topic_id, unit.source_range.start_offset,
+                                             unit.source_range.end_offset)] = result
+                await writer.save_checkpoint()
+            return result
+
+        async def save(checkpoint):
+            saved.append(checkpoint)
+
+        settings = make_settings(note_strict_grounding=False, note_compile=False,
+                                 note_enable_deterministic_fallback=True)
+        with mock.patch.object(notes_mod, "_structure_piece", new=fake_piece):
+            with self.assertRaisesRegex(RuntimeError, "implementation bug"):
+                await structure_document(source_text, settings, object(), on_section_checkpoint=save)
+
+        self.assertTrue(saved)
+        completed = [item for notes in saved[-1].completed.values() for item in notes.sections]
+        self.assertTrue(any("valid source-backed passage" in " ".join(section.paragraphs)
+                            for section in completed))
+
+    async def test_unrecoverable_provider_failure_exposes_partial_valid_artifact(self):
+        source_text = "# First\nA valid source-backed passage.\n\n# Second\nProvider failure passage."
+
+        async def fake_piece(_session, _settings, source, unit, **kwargs):
+            body = source.body(unit)
+            if "Provider failure" in body:
+                raise LLMError("synthetic provider failure")
+            text = body.split("\n", 1)[-1].strip()
+            result = StructuredNotes(
+                title="Lesson", input_ranges=(unit.source_range,),
+                sections=(NoteSection(heading="First", paragraphs=(text,)),),
+            )
+            writer = kwargs.get("writer")
+            if writer is not None:
+                writer.checkpoint.completed[(unit.topic_id, unit.source_range.start_offset,
+                                             unit.source_range.end_offset)] = result
+                await writer.save_checkpoint()
+            return result
+
+        settings = make_settings(note_strict_grounding=False, note_compile=False,
+                                 note_enable_deterministic_fallback=False)
+        with mock.patch.object(notes_mod, "_structure_piece", new=fake_piece):
+            with self.assertRaises(notes_mod.SectionGenerationError) as raised:
+                await structure_document(source_text, settings, object())
+
+        partial = raised.exception.partial_notes
+        self.assertIsNotNone(partial)
+        self.assertEqual(partial.quality_state, QUALITY_DEGRADED)
+        self.assertTrue(any("valid source-backed passage" in " ".join(section.paragraphs)
+                            for section in partial.sections))
+        self.assertTrue(partial.failed_sections)
+
     async def test_provider_failure_uses_deterministic_chunk_fallback(self):
         async def failed_piece(*_args, **_kwargs):
             raise LLMError("synthetic provider failure")
@@ -258,13 +324,16 @@ class StrictFillAndFinalSafetyTests(unittest.IsolatedAsyncioTestCase):
         settings = make_settings(
             note_strict_grounding=True,
             note_quality_gate="repair",
-            note_max_repair_attempts=0,
+            note_repair_budget=0,
             note_completeness_fill=True,
             note_compile=False,
         )
         with mock.patch.object(notes_mod, "complete_json", new=fake_complete_json):
             notes = await structure_document(SOURCE, settings, object())
         self.assertFalse(any(call.get("task") == "BOOKLET_REPAIR" for call in calls))
+        self.assertEqual(notes.verification_report.repair_calls, 0)
+        self.assertEqual(notes.verification_report.repair_budget, 0)
+        self.assertTrue(notes.verification_report.repair_budget_exhausted)
         self.assertFalse(notes.verification_report.passed)
         self.assertIn("500 mg", notes.to_json())
 

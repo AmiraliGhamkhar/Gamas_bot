@@ -20,6 +20,7 @@ from unittest.mock import patch
 import pytest
 from pypdf import PdfReader
 
+from gamas_bot import docx_export, notes_pdf
 from gamas_bot.artifact_validation import validate_docx_artifact, validate_pdf_artifact
 from gamas_bot.docx_export import DocumentMeta, build_notes_docx
 from gamas_bot.notes_pdf import build_notes_pdf
@@ -36,21 +37,32 @@ CONTENT = (
 )
 
 
+async def _outline_provider(_session, _settings, *, user, **_kwargs):
+    units = json.loads(user)["source_units"]
+    return {"title": "Plants", "chapters": [{"id": "c1", "title": "Plants", "topics": [
+        {"id": f"t{i}", "title": "Plants", "description": "Source-backed plant material.",
+         "source_unit_ids": [unit["id"]], "required_dimensions": [], "key_terms": [],
+         "important_numbers": [], "dependencies": []}
+        for i, unit in enumerate(units)
+    ]}]}
+
+
 @pytest.fixture(scope="module")
 def booklet():
     """A verified booklet produced through the real generation path."""
     payload = {"title": "Plants", "sections": [{"heading": "Plants", "paragraphs": CONTENT}]}
     session = FakeSession([json.dumps(payload)])
     settings = make_settings(avalai_api_key="fake-key", note_compile=False)
-    result, fallback = asyncio.run(
-        generate_full_booklet(
-            office_source_chunks("\n".join(CONTENT), []),
-            title="Plants",
-            settings=settings,
-            session=session,
-            source_type="txt",
+    with patch("gamas_bot.booklet.outline.complete_json", side_effect=_outline_provider):
+        result, fallback = asyncio.run(
+            generate_full_booklet(
+                office_source_chunks("\n".join(CONTENT), []),
+                title="Plants",
+                settings=settings,
+                session=session,
+                source_type="txt",
+            )
         )
-    )
     assert not fallback
     assert result.verification_report is not None and result.verification_report.passed
     return result, session
@@ -62,7 +74,10 @@ class TestDocxRendering:
         payload = build_notes_docx(notes, meta=DocumentMeta(reference="TEST"))
         assert payload[:2] == b"PK"
         validate_docx_artifact(payload)
-        assert CONTENT[-1] in docx_text(payload)
+        rendered = docx_text(payload)
+        # Every source-backed required section survives into the actual artifact,
+        # not merely into the in-memory StructuredNotes object.
+        assert all(content in rendered for content in CONTENT)
 
 
 class TestPdfRendering:
@@ -73,6 +88,19 @@ class TestPdfRendering:
         validate_pdf_artifact(payload)
         reader = PdfReader(io.BytesIO(payload))
         assert len(reader.pages) >= 1
+        rendered = "\n".join(page.extract_text() or "" for page in reader.pages)
+        assert all(content in rendered for content in CONTENT)
+
+
+def test_output_generation_failures_are_not_returned_as_successful_artifacts(booklet):
+    notes, _session = booklet
+    with patch.object(docx_export, "_finish_static_toc", side_effect=OSError("disk full")):
+        with pytest.raises(OSError, match="disk full"):
+            build_notes_docx(notes, meta=DocumentMeta(reference="TEST"))
+
+    with patch.object(notes_pdf, "_build_notes_pdf_reportlab", side_effect=OSError("font unavailable")):
+        with pytest.raises(OSError, match="font unavailable"):
+            build_notes_pdf(notes, engine="reportlab")
 
 
 class TestHtmlRendering:

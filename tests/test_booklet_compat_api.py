@@ -200,8 +200,6 @@ class TestBookletPackageSurface:
             "find_gaps",
             "SourceCoverageError",
             "classify_limit",
-            "build_outline_plan",
-            "build_coverage_map",
         ):
             assert hasattr(booklet, name), f"gamas_bot.booklet lost {name}"
 
