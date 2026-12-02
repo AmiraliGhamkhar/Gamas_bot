@@ -959,10 +959,11 @@ class ContentPlan:
 def plan_from_document(
     document: NormalizedDocument, *, depth: str = DEFAULT_PLAN_DEPTH
 ) -> ContentPlan:
-    """Build the deterministic fallback ``ContentPlan`` without a model request.
+    """Build the extractive ``ContentPlan`` without a model request.
 
-    Normal pipeline orchestration should call ``booklet.planning.build_content_plan``
-    so the Global Outline is used whenever a planner route is available.
+    This is the canonical generation plan: every source block is covered once.
+    ``booklet.planning.build_content_plan`` uses this path and may only refine
+    weak local windows when ``note_llm_planner`` is enabled.
     """
     from .booklet.planning import build_deterministic_plan
 

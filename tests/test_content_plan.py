@@ -112,30 +112,23 @@ def test_context_projects_the_full_plan_without_mutating_or_truncating_it():
     assert plan.topics[-1].title == "Topic 249 of the illustration"
 
 
-def test_live_chunk_map_uses_the_canonical_plan_and_counts_one_outline_request():
+def test_live_chunk_map_uses_the_canonical_plan_without_an_outline_request():
     body = "Repeated synthetic evidence describes a sample. " * 36
     source = NormalizedDocument.from_source_text(f"# Optical sensors\n{body}\n\n# Mirrors\n{body}")
     session = FakeSession([sample_notes_json()] * 30)
     settings = make_settings(note_chunk_chars=700, note_compile=False, note_concurrency=1, avalai_api_key="avalai-test-key")
     outline_calls = []
 
-    async def outline_provider(_session, _settings, *, user, **_kwargs):
-        data = json.loads(user)
-        ids = [unit["id"] for unit in data["source_units"]]
-        outline_calls.append(ids)
-        return {"title": "Sensors", "chapters": [{"id": "c1", "title": "Sensors", "topics": [
-            {"id": f"t{i}", "title": f"Topic {i}", "description": f"Source content {i}",
-             "source_unit_ids": [ref], "required_dimensions": [], "key_terms": [],
-             "important_numbers": [], "dependencies": []}
-            for i, ref in enumerate(ids)
-        ]}]}
+    async def outline_provider(*_args, **_kwargs):
+        outline_calls.append("called")
+        raise AssertionError("global outline must not drive generation")
 
     with patch("gamas_bot.booklet.outline.complete_json", side_effect=outline_provider):
         notes = asyncio.run(structure_document(source, settings, session))
-    assert len(outline_calls) == 1
-    assert 2 < len(session.calls) == len(notes.input_ranges)
-    second = session.calls[1]["json"]["messages"]
-    assert "موضوع همین بخش: Topic 0" in second[1]["content"]
+    assert outline_calls == []
+    assert 1 < len(session.calls) == len(notes.input_ranges)
+    first = session.calls[0]["json"]["messages"]
+    assert "Optical sensors" in first[1]["content"] or "موضوع همین بخش" in first[1]["content"]
 
 
 @pytest.mark.parametrize("defect", ["duplicate_id", "unknown_block", "unknown_parent", "cycle", "range_gap",

@@ -133,18 +133,10 @@ def test_outline_precedes_generation_and_is_restored_from_checkpoint():
     events = []
     saved = []
 
-    async def planner(_session, _settings, *, user, task, **_kwargs):
-        assert task == "BOOKLET_PLAN"
-        events.append("plan")
-        data = json.loads(user)
-        result = response([unit["id"] for unit in data["source_units"]])
-        result["chapters"][0]["topics"][0]["description"] = "The lens bends light."
-        return result
-
     async def writer(_session, _settings, *, user, task, **_kwargs):
         assert task == "BOOKLET_GENERATION"
         events.append("generation")
-        assert "موضوع و طرح" in user and "The lens bends light." in user
+        assert "The lens bends light." in user
         return {"title": "Optics", "sections": [{"heading": "Optics", "paragraphs": ["The lens bends light."]}]}
 
     async def save(checkpoint):
@@ -152,13 +144,12 @@ def test_outline_precedes_generation_and_is_restored_from_checkpoint():
 
     async def run():
         settings = make_settings(avalai_api_key="synthetic-planner-key", note_compile=False, note_completeness_fill=False)
-        with patch("gamas_bot.booklet_outline.complete_json", side_effect=planner), \
+        with patch("gamas_bot.booklet_outline.complete_json", side_effect=AssertionError("outline must not run")), \
              patch("gamas_bot.notes.complete_json", side_effect=writer):
             await structure_document(document, settings, object(), on_section_checkpoint=save)
-        assert events == ["plan", "generation"] and saved
+        assert events == ["generation"] and saved
         restored = SectionCheckpoint.from_payload(saved[-1])
-        assert restored.plan.planner == "llm"
-        assert restored.plan.topic("t0").chapter_id == "c1"
+        assert restored.plan.planner == "deterministic"
         with patch("gamas_bot.booklet_outline.complete_json", side_effect=AssertionError("plan already saved")), \
              patch("gamas_bot.notes.complete_json", side_effect=AssertionError("section already saved")):
             result = await structure_document(document, settings, object(), section_checkpoint=restored)
@@ -176,23 +167,20 @@ def test_malformed_outline_fails_without_generation():
             asyncio.run(generate_global_outline(document, make_settings(), object()))
 
 
-@pytest.mark.parametrize("failure", ["timeout", "invalid"])
-def test_canonical_plan_falls_back_for_timeout_or_invalid_outline(failure):
+def test_canonical_plan_is_extractive_and_ignores_outline_failures():
     document = NormalizedDocument.from_source_text("# First\nA complete source paragraph.\n\n# Second\nAnother source paragraph.")
     settings = make_settings(avalai_api_key="synthetic-planner-key")
     calls = []
 
     async def provider(*_args, **_kwargs):
-        calls.append(failure)
-        if failure == "timeout":
-            raise TimeoutError("synthetic outline timeout")
-        return {"title": "invalid", "chapters": []}
+        calls.append("outline")
+        raise TimeoutError("synthetic outline timeout")
 
     with patch("gamas_bot.booklet_outline.complete_json", side_effect=provider):
         result = asyncio.run(build_content_plan(document, settings, object()))
 
     fallback = plan_from_document(document)
-    assert len(calls) == 1
+    assert calls == []
     assert result.planner == "deterministic"
     assert result.validate(document) is result
     assert result.to_payload().keys() == fallback.to_payload().keys()
@@ -211,25 +199,8 @@ def test_no_provider_route_builds_canonical_plan_without_network_call():
 def test_llm_and_deterministic_outline_emit_the_same_content_plan_schema():
     document = NormalizedDocument.from_source_text("# First\nSource one.\n\n# Second\nSource two.")
     settings = make_settings(avalai_api_key="synthetic-planner-key")
-
-    async def provider(_session, _settings, *, user, **_kwargs):
-        data = json.loads(user)
-        ids = [unit["id"] for unit in data["source_units"]]
-        return response(ids)
-
-    with patch("gamas_bot.booklet.planning.build_deterministic_plan",
-               side_effect=AssertionError("successful outline must not build a competing plan")):
-        with patch("gamas_bot.booklet_outline.complete_json", side_effect=provider):
-            llm_plan = asyncio.run(build_content_plan(document, settings, object()))
+    with_key = asyncio.run(build_content_plan(document, settings, object()))
     fallback_plan = asyncio.run(build_content_plan(document, make_settings(), object()))
-
-    llm_payload, fallback_payload = llm_plan.to_payload(), fallback_plan.to_payload()
-    assert llm_plan.planner == "llm" and fallback_plan.planner == "deterministic"
-    assert llm_plan.validate(document) is llm_plan
-    assert fallback_plan.validate(document) is fallback_plan
-    assert llm_payload.keys() == fallback_payload.keys()
-    assert [topic.keys() for topic in llm_payload["topics"]] == [
-        topic.keys() for topic in fallback_payload["topics"]
-    ]
-    assert tuple(ref for topic in llm_plan.topics for ref in topic.source_block_ids) == llm_plan.coverage_requirements
-    assert tuple(ref for topic in fallback_plan.topics for ref in topic.source_block_ids) == fallback_plan.coverage_requirements
+    assert with_key.planner == fallback_plan.planner == "deterministic"
+    assert with_key.to_payload().keys() == fallback_plan.to_payload().keys()
+    assert tuple(ref for topic in with_key.topics for ref in topic.source_block_ids) == with_key.coverage_requirements
