@@ -550,3 +550,56 @@ def test_single_request_with_packed_topics_names_all_of_them(tmp_path):
     assert len(calls) == len(_outline_source_units(document))
     for unit, message in zip(_outline_source_units(document), calls, strict=True):
         assert unit.title in message
+
+
+def test_unheaded_transcript_packs_requests_without_erasing_paragraph_sections(tmp_path):
+    paragraphs = [
+        f"Paragraph {index} explains a distinct educational concept with its own claim and example. "
+        + "Supporting detail keeps this transcript paragraph substantial. " * 5
+        for index in range(1, 19)
+    ]
+    source = NormalizedDocument.from_source_text(
+        "\n\n".join(paragraphs), source_type="audio", kind="transcript",
+    )
+    settings = _shipped_settings(
+        tmp_path, NOTE_PACK_TARGET_CHARS="20000", NOTE_COMPLETENESS_FILL="false",
+        NOTE_COMPILE="false", NOTE_STRICT_GROUNDING="false",
+    )
+    generation_users: list[str] = []
+
+    async def provider(_session, _settings, *, task, user, **_kwargs):
+        assert task == "BOOKLET_GENERATION"
+        generation_users.append(user)
+        metadata = json.loads(next(
+            line.split(": ", 1)[1] for line in user.splitlines()
+            if line.startswith("موضوع و طرح (فقط ساختار):")
+        ))
+        owned = metadata.get("packed_topics") or [metadata["topic"]]
+        return {
+            "title": "Unheaded transcript",
+            "sections": [
+                {"heading": topic["title"], "paragraphs": [topic["title"]]}
+                for topic in owned
+            ],
+        }
+
+    with patch.object(n, "complete_json", side_effect=provider):
+        notes = asyncio.run(n.structure_document(source, settings, object()))
+
+    assert 1 <= len(generation_users) < len(paragraphs)
+    assert len(notes.sections) == len(paragraphs)
+    assert tuple(section.topic_id for section in notes.sections) == tuple(
+        topic.id for topic in plan_from_document(source).topics
+    )
+    assert "".join(
+        source.text[span.start_offset:span.end_offset] for span in notes.input_ranges
+    ) == source.text
+    packed_metadata = [json.loads(next(
+        line.split(": ", 1)[1] for line in user.splitlines()
+        if line.startswith("موضوع و طرح (فقط ساختار):")
+    )) for user in generation_users]
+    owned = [metadata.get("packed_topics") or [metadata["topic"]] for metadata in packed_metadata]
+    assert [topic["title"] for group in owned for topic in group] == [
+        topic.title for topic in plan_from_document(source).topics
+    ]
+    assert any(len(group) > 1 for group in owned), "the 20k request budget must pack paragraphs"

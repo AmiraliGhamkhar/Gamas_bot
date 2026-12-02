@@ -191,3 +191,26 @@ def test_local_planner_requires_a_complete_strict_json_object(raw):
     assert _parse_json_object(' {"topics": []} ', strict=True) == {"topics": []}
     with pytest.raises(LLMResponseError):
         _parse_json_object(raw, strict=True)
+
+
+def test_long_unheaded_transcript_keeps_every_paragraph_as_a_plan_topic():
+    paragraphs = [
+        f"Paragraph {index} explains a distinct educational concept with its own claim and example. " + (
+            "Supporting detail makes the paragraph long enough to exercise real transcript planning. " * 4
+        )
+        for index in range(1, 19)
+    ]
+    source = NormalizedDocument.from_source_text(
+        "\n\n".join(paragraphs), source_type="audio", kind="transcript",
+    )
+    assert len(source.source_blocks) == 18
+    assert len(source.text) > 4_000
+
+    plan = plan_from_document(source)
+
+    assert plan.planner == "deterministic"
+    assert len(plan.topics) == 18
+    assert tuple(
+        block_id for topic in plan.topics for block_id in topic.source_block_ids
+    ) == tuple(block.id for block in source.source_blocks)
+    assert plan.issues(source) == []
