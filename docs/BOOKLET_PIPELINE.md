@@ -123,6 +123,23 @@ The outline is generated **before any section request**. A malformed or failed
 outline is never silently replaced with a different plan — the job fails
 explicitly.
 
+The outline is the **authoritative structural plan** for generation. After it
+is validated, `note_planning.outline_to_plan()` derives the canonical
+`ContentPlan` from it: every outline chapter/topic becomes a `PlanTopic`, with
+its `source_ranges`, `description`, `critical_terms` (from `key_terms`),
+`important_numbers`, `depends_on` (from `dependencies`) and chapter grouping
+(`parent_id`) taken from the outline. `build_semantic_topics`, section writing,
+verification and synthesis all consume that outline-derived plan, so the
+outline — not the deterministic plan that only seeded outline generation —
+controls section boundaries, topics, expected content, terminology, important
+details, topic dependencies and source references. Source coverage is
+preserved exactly: each source block appears once, in order, under the outline
+topic that references its source unit. Source-grounded signals are reused for
+`important_facts` and `required_dimensions` so a dimension is only required
+when the field it maps to is non-empty (a formula/definition dimension is only
+required when the source actually contains that fact). An incomplete or
+inconsistent outline is rejected by `ContentPlan.validate()` before generation.
+
 The outline is recorded in the plan metadata under the `global_outline` key,
 together with the ordered source-unit intervals. `gamas_bot/booklet/outline.py`
 turns that into two explicit artifacts:
@@ -175,6 +192,18 @@ section carries:
 * its generation status (`quality_state`: `VERIFIED`, `REPAIRED`, `DEGRADED`,
   `RECOVERED`),
 * its verification status (the `VerificationReport`).
+
+Each writer request carries explicit, per-topic **content expectations** under
+`must_preserve`: the critical terminology (`critical_terms`) and important
+numbers (`important_numbers`) the section must not drop, plus `expected_content`
+(the topic description). These are scoped to the unit's own source body, so a
+packed or split leaf is only asked to preserve the signals that actually appear
+in the source range it owns — never a sibling topic's terms. Source-grounded
+facts (`important_facts`) are deliberately omitted from the metadata because they
+are full source sentences already carried in the source body; repeating them
+would inflate the request budget without adding information. The model is
+therefore told exactly what educational content has to survive, instead of being
+left to notice every critical term or number on its own.
 
 A section is **not** successful merely because the model returned valid JSON.
 It must also satisfy the coverage and quality checks.
@@ -502,6 +531,8 @@ python -m pytest tests/test_booklet_coverage_invariant.py \
 | --- | --- |
 | The pure invariant | `TestCoverageInvariant` |
 | The Global Outline and the Coverage Map | `TestOutlineCoverageMap` |
+| The Global Outline is the authoritative generation plan | `tests/test_outline_authoritative.py` |
+| Content-loss prevention across the pipeline | `tests/test_content_loss_prevention.py` |
 | source → outline → units → sections covers the source | `TestEndToEndCoverage` |
 | 10k / 30k / 65k / 100k / 200k+ transcripts | `TestLargeTranscript` |
 | Empty and failed sections | `TestEmptyAndFailedSections` |

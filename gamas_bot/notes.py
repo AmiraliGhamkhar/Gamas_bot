@@ -1979,17 +1979,51 @@ def _section_prompt_metadata(
     *,
     strict: bool,
     packed_topics: Sequence[PlannedTopic] = (),
+    source_body: str = "",
 ) -> str:
     # The plan projection is deliberately structural. No other topic's prose,
     # examples, numbers, or source text is included in this writer's request.
+    # The explicit content expectations the section must not drop -- critical
+    # terminology and important numbers -- travel under ``must_preserve`` so the
+    # writer knows exactly what has to survive into the section, instead of
+    # being left to notice every term or number on its own. Source-grounded
+    # facts (``important_facts``) are deliberately omitted here: they are full
+    # source sentences already carried in the source body, and repeating them
+    # would inflate the request budget without adding new information.
+    #
+    # For a packed or split unit the expectations are aggregated across only the
+    # topics whose source ranges are actually in this unit (``packed_topics``),
+    # never a sibling topic whose blocks were not assigned here. When the
+    # unit's source body is available, expectations are further scoped to the
+    # signals that actually appear in that body, so a split leaf is never asked
+    # to preserve a term or number from a block it does not own. Only non-empty
+    # expectations are included; an empty list means the source had none, never
+    # that one was lost.
+    scoped = packed_topics or (topic,)
+    terms: list[str] = []
+    numbers: list[str] = []
+    for item in scoped:
+        terms.extend(item.critical_terms)
+        numbers.extend(item.important_numbers)
+    if source_body:
+        terms = [term for term in terms if term in source_body]
+        numbers = [number for number in numbers if number in source_body]
+    must_preserve: dict[str, tuple[str, ...]] = {}
+    if terms:
+        must_preserve["terms"] = tuple(dict.fromkeys(terms))
+    if numbers:
+        must_preserve["numbers"] = tuple(dict.fromkeys(numbers))
     payload: dict[str, object] = {
         "topic": {"id": topic.id, "title": topic.title, "parent_id": topic.parent_id,
-                  "dimensions_if_evidenced": topic.required_dimensions},
+                  "dimensions_if_evidenced": topic.required_dimensions,
+                  "must_preserve": must_preserve},
         "plan": {"position": position, "topic_count": len(plan.topics),
                  "previous_id": plan.topics[position - 2].id if position > 1 else None,
                  "next_id": plan.topics[position].id if position < len(plan.topics) else None},
         "strict_grounding": strict,
     }
+    if topic.description and (not source_body or topic.description in source_body):
+        payload["topic"]["expected_content"] = topic.description
     if len(packed_topics) > 1:
         payload["packed_topics"] = [
             {"id": item.id, "title": item.title, **({"parent_id": item.parent_id} if item.parent_id else {})}
@@ -2120,6 +2154,7 @@ class SectionWriter:
                 part_position,
                 strict=self.settings.note_strict_grounding,
                 packed_topics=packed_topics if len(packed_topics) > 1 else (),
+                source_body=body,
             )
             outline_topics = [item for spans, item in self._outline_topics if any(
                 start < part.source_range.end_offset and part.source_range.start_offset < end
@@ -2172,7 +2207,9 @@ async def generate_section(
     router.bind(document, plan)
     source = SemanticSource(document)
     position = plan.topics.index(topic) + 1
-    metadata = _section_prompt_metadata(topic, plan, position, strict=router.settings.note_strict_grounding)
+    metadata = _section_prompt_metadata(topic, plan, position,
+                                        strict=router.settings.note_strict_grounding,
+                                        source_body=source.body(unit))
     budget = effective_chunk_chars(router.settings, system_prompt=section_writer_system_prompt(),
                                    extra_reserve_chars=len(metadata) + 200)
     units = source.fit([unit], lambda body: len(body) <= budget, max_probe_chars=budget)
@@ -2468,6 +2505,7 @@ async def _structure_booklet(
         # The outline is generated before any section requests. A malformed or
         # failed outline is not silently replaced with a different plan.
         from .booklet_outline import generate_global_outline
+        from .note_planning import outline_to_plan
 
         outline = await generate_global_outline(normalized, plan, settings, session)
         artifact = {"outline": outline.outline, "units": [
@@ -2475,9 +2513,14 @@ async def _structure_booklet(
              "start": unit.source_range.start_offset, "end": unit.source_range.end_offset}
             for unit in outline.units
         ]}
-        plan = replace(plan, planner="llm", metadata=(*plan.metadata, ("global_outline", json.dumps(
-            artifact, ensure_ascii=False, separators=(",", ":"),
-        )))).validate(normalized)
+        outline_json = json.dumps(artifact, ensure_ascii=False, separators=(",", ":"))
+        # The Global Outline is the authoritative structural plan: derive the
+        # generation plan (topics, chapters, source ranges, dependencies,
+        # expected content, terminology, important details) from it so semantic
+        # units, section writing, verification and synthesis all follow the
+        # outline rather than the deterministic plan that only seeded it.
+        plan = outline_to_plan(outline.outline, outline.units, normalized, plan)
+        plan = replace(plan, metadata=(*plan.metadata, ("global_outline", outline_json))).validate(normalized)
     schema = _response_schema(settings)
     ratio = settings.llm_token_estimation_chars_per_token
 
