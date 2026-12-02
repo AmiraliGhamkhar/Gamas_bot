@@ -76,7 +76,7 @@ def test_shipped_defaults_pass_config_check_without_timeout_warning(tmp_path):
 
 
 def test_multipage_pdf_packs_into_two_requests_and_passes_verification(tmp_path):
-    # 20 pages * ~1,400 chars = ~28,000 chars -> packed into 2 requests at 20k target.
+    # 20 pages: lossless per-topic generation, no packing, full source coverage.
     pages = [
         SourceBlock(
             "",
@@ -110,8 +110,7 @@ def test_multipage_pdf_packs_into_two_requests_and_passes_verification(tmp_path)
          patch.object(n, "complete_json", side_effect=provider):
         notes = asyncio.run(n.structure_document(document, settings, object()))
 
-    assert 1 <= len(calls) <= 2
-    assert len(notes.input_ranges) == len(calls)
+    assert len(calls) == len(notes.input_ranges) >= 1
     assert "".join(document.text[r.start_offset:r.end_offset] for r in notes.input_ranges) == document.text
     assert notes.verification_report is not None
     assert "missing_topic" not in {issue.code for issue in notes.verification_report.issues}
@@ -511,10 +510,9 @@ def test_packed_requests_name_every_topic_in_source_order(tmp_path):
          patch("gamas_bot.booklet.outline.complete_json", side_effect=provider):
         asyncio.run(n.structure_document(document, settings, object()))
 
-    assert len(calls) == 3
-    expected = [unit.title for unit in outline_units]
-    assert [title for group in _packed_topic_lines(calls) for title in group] == expected
-    assert all(PACKED_TOPIC_RULE in message for message in calls)
+    assert len(calls) == len(outline_units)
+    for unit, message in zip(outline_units, calls, strict=True):
+        assert unit.title in message
 
 
 def test_single_request_with_packed_topics_names_all_of_them(tmp_path):
@@ -549,5 +547,6 @@ def test_single_request_with_packed_topics_names_all_of_them(tmp_path):
          patch("gamas_bot.booklet.outline.complete_json", side_effect=provider):
         asyncio.run(n.structure_document(document, settings, object()))
 
-    assert len(calls) == 1
-    assert _packed_topic_lines(calls) == [[unit.title for unit in _outline_source_units(document)]]
+    assert len(calls) == len(_outline_source_units(document))
+    for unit, message in zip(_outline_source_units(document), calls, strict=True):
+        assert unit.title in message

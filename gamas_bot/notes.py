@@ -115,8 +115,6 @@ from .semantic_segments import (
     SemanticSource,
     SemanticUnit,
     build_semantic_topics,
-    chapter_map_for_plan,
-    pack_semantic_units,
 )
 from .textnorm import normalize_for_compare
 from .transcript import split_transcript
@@ -2758,7 +2756,6 @@ async def _structure_booklet(
                 "پنجرهٔ زمینهٔ مدل پس از کسر دستور، قالب، سقف پاسخ و حاشیهٔ ایمنی، فضایی برای متن ورودی ندارد."
             )
         max_chars = budget.chunk_char_ceiling
-        pack_target = budget.pack_target_chars
         logger.info("booklet chunk budget %s", budget.diagnostics())
 
         def topics_for_range(start: int, end: int) -> tuple[PlannedTopic, ...]:
@@ -2805,24 +2802,7 @@ async def _structure_booklet(
             topics, lambda text: len(text) <= max_chars, fits_unit=fits_unit,
             max_probe_chars=max_chars,
         )
-        chapter_map = chapter_map_for_plan(active_plan)
-
-        def fits_packed(group: Sequence[SemanticUnit], text: str) -> bool:
-            start = group[0].source_range.start_offset
-            end = group[-1].source_range.end_offset
-            return fits_request(text, topics_for_range(start, end), pack_target)
-
-        units = (
-            pack_semantic_units(
-                source,
-                fitted,
-                target_chars=pack_target,
-                fits_group=fits_packed,
-                chapter_by_topic=chapter_map,
-            )
-            if pack_target > 0 and len(fitted) > 1
-            else fitted
-        )
+        units = fitted
         telemetry = current_telemetry()
         if telemetry is not None:
             telemetry.record_units(len(topics), len(units))
@@ -2831,6 +2811,13 @@ async def _structure_booklet(
     units = await asyncio.to_thread(fit_plan, plan)
     if not units:
         raise StructuringError("متن ورودی خالی بود.")
+    if 1 < len(units) and (section_checkpoint is None or not section_checkpoint.fingerprint):
+        from .booklet.planning import maybe_refine_plan
+
+        refined = await maybe_refine_plan(plan, normalized, settings, session)
+        if refined is not plan:
+            plan = refined
+            units = await asyncio.to_thread(fit_plan, plan)
     input_ranges = tuple(unit.source_range for unit in units)
     semaphore = _note_semaphore(settings, len(units))
     writer = SectionWriter(settings, session, mode=resolved_mode, semaphore=semaphore, checkpoint=section_checkpoint,

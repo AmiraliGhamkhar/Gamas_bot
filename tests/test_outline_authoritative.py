@@ -199,7 +199,7 @@ class TestContentPlanFromOutline:
 # ---------------------------------------------------------------------------
 
 
-def test_the_generation_plan_follows_the_global_outline_end_to_end():
+def test_the_generation_plan_covers_the_full_source_without_a_global_outline():
     document = NormalizedDocument.from_source_text(_source())
     text = document.text
     plan_calls: list[dict] = []
@@ -240,22 +240,15 @@ def test_the_generation_plan_follows_the_global_outline_end_to_end():
         return result
 
     result = asyncio.run(run())
-    # The outline was generated exactly once.
-    assert len(plan_calls) == 1 and "source_units" in plan_calls[0]
-    # The generation plan stored on the checkpoint is the outline-derived plan.
+    assert plan_calls == []
     assert saved
     plan = saved[-1].plan
-    assert [topic.id for topic in plan.topics] == ["o1", "o2", "o3"]
-    assert plan.planner == "llm"
-    assert plan.topic("o1").chapter_id == "c1"
-    assert plan.topic("o2").chapter_id == "c2"
-    # Every outline topic drove a section-writing request carrying its title.
-    for title in ("مفاهیم ادغام‌شده", "موضوع میانی", "موضوع پایانی"):
-        assert any(title in user for user in generation_users)
-    # The booklet still covers the complete source exactly once.
+    assert plan.planner == "deterministic"
+    assert tuple(ref for topic in plan.topics for ref in topic.source_block_ids) == plan.coverage_requirements
     summary = build_coverage(notes_ranges(result), len(text))
     assert summary.complete is True and summary.missing_length == 0
     assert result.sections
+    assert generation_users
 
 
 def test_invalid_canonical_plan_is_rejected_before_any_generation_request():
@@ -339,8 +332,7 @@ def test_pipeline_stages_share_the_identical_canonical_plan():
         ]}
 
     def chunk(document_arg, plan_arg):
-        if plan_arg.planner == "llm":
-            observed["chunking"].append(plan_arg)
+        observed["chunking"].append(plan_arg)
         return original_chunk(document_arg, plan_arg)
 
     def bind(writer, document_arg, plan_arg, units=()):
@@ -387,7 +379,7 @@ def test_pipeline_stages_share_the_identical_canonical_plan():
 
     result, trace = asyncio.run(run())
     canonical = observed["binding"][0]
-    assert canonical.planner == "llm"
+    assert canonical.planner == "deterministic"
     assert canonical.validate(document) is canonical
     assert observed["chunking"] and observed["writing"]
     assert observed["synthesis"] and observed["verification"] and observed["reporting"]
