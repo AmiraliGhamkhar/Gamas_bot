@@ -78,6 +78,18 @@ class VerificationIssue:
     source_references: list[str]
 
 
+@dataclass(frozen=True, slots=True)
+class RepairAttempt:
+    """Observable record of a single targeted repair attempt."""
+
+    round_index: int
+    target_kind: str  # "section" | "topic"
+    target_id: str
+    issue_codes: tuple[str, ...]
+    status: str  # "succeeded" | "failed" | "skipped_repeated"
+    reason: str = ""
+
+
 @dataclass
 class VerificationReport:
     passed: bool
@@ -85,6 +97,21 @@ class VerificationReport:
     coverage_score: float
     structural_score: float
     evidence_score: float
+    repair_attempts: tuple[RepairAttempt, ...] = ()
+
+    @property
+    def repaired_targets(self) -> list[str]:
+        """Target identifiers whose repair attempt succeeded."""
+        seen: list[str] = []
+        for attempt in self.repair_attempts:
+            if attempt.status == "succeeded" and attempt.target_id not in seen:
+                seen.append(attempt.target_id)
+        return seen
+
+    @property
+    def failed_repairs(self) -> list[RepairAttempt]:
+        """Repair attempts that failed or were rejected by local validation."""
+        return [attempt for attempt in self.repair_attempts if attempt.status == "failed"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -678,9 +705,12 @@ _SEMANTIC_PROMPT = """بررسی کنید آیا شاهد دقیقاً ادعا 
 فقط شیء JSON با verdicts برگردانید: آرایه‌ای از {"id":"q1","verdict":"supported|unsupported|unclear"}.
 برای هر شناسه دقیقاً یک پاسخ بدهید. وقتی شاهد ناکافی است unclear را انتخاب کنید. هیچ متن دیگری برنگردانید."""
 
-_REPAIRABLE = frozenset({"number_mismatch", "unit_mismatch", "date_mismatch", "unsupported_term", "unsupported_claim",
-                         "unsupported_table", "semantic_contradiction", "missing_number", "missing_date", "missing_term",
-                         "missing_topic", "missing_source_block", "missing_dimension"})
+REPAIRABLE_ISSUE_CODES = frozenset({
+    "number_mismatch", "unit_mismatch", "date_mismatch", "unsupported_term", "unsupported_claim",
+    "unsupported_table", "semantic_contradiction", "missing_number", "missing_date", "missing_term",
+    "missing_topic", "missing_source_block", "missing_dimension",
+})
+_REPAIRABLE = REPAIRABLE_ISSUE_CODES
 
 #: Hard safety limit on the number of verify/repair iterations inside
 #: :func:`verify_and_repair`. Each round repairs *every* actionable node, so a
@@ -724,6 +754,8 @@ class _VerificationRun:
         self.allow_reasoning = self.strict and self.settings.note_quality_gate == "repair"
         self.semantic_attempts = 0
         self.semantic_cache: dict[tuple, str] = {}
+        self.repair_history: list[RepairAttempt] = []
+        self._attempted_targets: set[tuple[str, str, tuple[str, ...]]] = set()
         self.schema = n._response_schema(self.settings)
         self.repair_budget = self.capacity(_REPAIR_PROMPT, self.schema, "BOOKLET_REPAIR")
         self.semantic_budget = self.capacity(_SEMANTIC_PROMPT, None, "BOOKLET_VERIFY") if self.allow_reasoning else 0
@@ -810,7 +842,23 @@ class _VerificationRun:
                 nodes[("topic", issue.topic_id)].append(finding)
         return sorted(nodes.values(), key=lambda node: min(_SEVERITY[f.issue.severity] for f in node))
 
-    async def repair(self, draft: n.StructuredNotes, check: _Check) -> tuple[n.StructuredNotes, bool]:
+    def _record_repair(self, *, round_index: int, target_kind: str, target_id: str,
+                       issue_codes: tuple[str, ...], status: str, reason: str = "") -> None:
+        attempt = RepairAttempt(
+            round_index=round_index,
+            target_kind=target_kind,
+            target_id=target_id,
+            issue_codes=issue_codes,
+            status=status,
+            reason=reason,
+        )
+        self.repair_history.append(attempt)
+        logger.info(
+            "booklet repair attempt round=%d target=%s:%s status=%s reason=%s issues=%s",
+            round_index, target_kind, target_id, status, reason or "ok", ",".join(issue_codes),
+        )
+
+    async def repair(self, draft: n.StructuredNotes, check: _Check, *, round_index: int = 1) -> tuple[n.StructuredNotes, bool]:
         if self.settings.note_quality_gate != "repair" or not (self.strict or self.settings.note_completeness_fill):
             return draft, False
         targets = self.repair_targets(check)
@@ -831,17 +879,40 @@ class _VerificationRun:
                 continue
             index = anchor.index
             original = initial_sections[index] if index is not None else None
+            target_kind = "section" if original is not None else "topic"
+            target_id = (
+                (original.section_id or original.topic_id or f"section[{index}]")
+                if original is not None
+                else (anchor.issue.topic_id or anchor.issue.section_id or "unknown")
+            )
+            issue_codes = tuple(sorted({f.issue.code for f in findings}))
+            target_key = (target_kind, target_id, issue_codes)
+            if target_key in self._attempted_targets:
+                self._record_repair(
+                    round_index=round_index, target_kind=target_kind, target_id=target_id,
+                    issue_codes=issue_codes, status="skipped_repeated", reason="already_attempted",
+                )
+                continue
+            self._attempted_targets.add(target_key)
             topic = self.source.topics.get(anchor.issue.topic_id or "")
             scope = self.source.scope(original) if original is not None else self.source.by_topic.get(anchor.issue.topic_id or "", _Evidence((), ""))
             if original is None and all(f.issue.code == "missing_source_block" for f in findings):
                 scope = self.source.evidence([ref for finding in findings for ref in finding.issue.source_references])
             if not scope.text.strip():
+                self._record_repair(
+                    round_index=round_index, target_kind=target_kind, target_id=target_id,
+                    issue_codes=issue_codes, status="failed", reason="no_evidence",
+                )
                 continue
             sentences = tuple(_sentences(scope.text))
             evidence = scope.text if len(scope.text) <= _MAX_EVIDENCE_CHARS else "\n".join(dict.fromkeys(
                 exact for finding in findings[:_MAX_REPAIR_ISSUES_PER_NODE]
                 if (exact := _closest(finding.assertion or finding.evidence, sentences))))
             if not evidence.strip() or len(evidence) > _MAX_EVIDENCE_CHARS:
+                self._record_repair(
+                    round_index=round_index, target_kind=target_kind, target_id=target_id,
+                    issue_codes=issue_codes, status="failed", reason="evidence_budget_exceeded",
+                )
                 continue
             request = json.dumps({
                 "target": {"topic_id": anchor.issue.topic_id, "section_id": anchor.issue.section_id,
@@ -854,22 +925,42 @@ class _VerificationRun:
                 "preserve": "Preserve all unaffected content, heading, order and provenance. Do not edit other sections.",
             }, ensure_ascii=False)
             if len(request) > self.repair_budget:
+                self._record_repair(
+                    round_index=round_index, target_kind=target_kind, target_id=target_id,
+                    issue_codes=issue_codes, status="failed", reason="request_budget_exceeded",
+                )
                 continue
             attempts += 1
             payload = await self.request(_REPAIR_PROMPT, request, task="BOOKLET_REPAIR", schema=self.schema)
             if not isinstance(payload, dict) or not isinstance(payload.get("sections"), list) or len(payload["sections"]) != 1:
+                self._record_repair(
+                    round_index=round_index, target_kind=target_kind, target_id=target_id,
+                    issue_codes=issue_codes, status="failed", reason="invalid_payload",
+                )
                 continue
             raw = payload["sections"][0]
             if n._contains_forbidden_booklet_metadata(raw) or not isinstance(raw, dict) or not isinstance(raw.get("heading"), str) or not raw["heading"].strip():
+                self._record_repair(
+                    round_index=round_index, target_kind=target_kind, target_id=target_id,
+                    issue_codes=issue_codes, status="failed", reason="forbidden_or_invalid_section",
+                )
                 continue
             candidate = n.NoteSection.from_payload(raw, 1)
             if candidate is None:
+                self._record_repair(
+                    round_index=round_index, target_kind=target_kind, target_id=target_id,
+                    issue_codes=issue_codes, status="failed", reason="parse_failed",
+                )
                 continue
             if original is not None:
                 candidate = replace(candidate, section_id=original.section_id, topic_id=original.topic_id,
                                     parent_topic_id=original.parent_topic_id, source_block_ids=original.source_block_ids,
                                     source_locators=original.source_locators)
                 if not _preserves_node(original, candidate, findings):
+                    self._record_repair(
+                        round_index=round_index, target_kind=target_kind, target_id=target_id,
+                        issue_codes=issue_codes, status="failed", reason="preservation_failed",
+                    )
                     continue
             elif topic is not None:
                 candidate = replace(candidate, heading=topic.title, section_id=f"repair:{topic.id}",
@@ -877,21 +968,37 @@ class _VerificationRun:
                                     source_locators=tuple(locator for locator in topic.locators
                                                           if self.source.valid_locator(locator, scope)))
             else:
+                self._record_repair(
+                    round_index=round_index, target_kind=target_kind, target_id=target_id,
+                    issue_codes=issue_codes, status="failed", reason="unknown_topic",
+                )
                 continue
             local = _local_check(candidate, scope, strict=True)
             before = _local_check(original, scope, strict=True) if original else []
             known = {_finding_key(f) for f in before if f.issue.severity == "critical"}
             if any(f.issue.severity == "critical" and _finding_key(f) not in known for f in local):
+                self._record_repair(
+                    round_index=round_index, target_kind=target_kind, target_id=target_id,
+                    issue_codes=issue_codes, status="failed", reason="new_critical_issue",
+                )
                 continue
             if original is not None:
                 if candidate == original or not _improves_node(original, candidate, findings, before, local):
+                    self._record_repair(
+                        round_index=round_index, target_kind=target_kind, target_id=target_id,
+                        issue_codes=issue_codes, status="failed", reason="no_improvement",
+                    )
                     continue
                 assert index is not None
                 result[index] = candidate
             else:
                 result.append(candidate)
             changed = True
-        logger.info("booklet node repair attempts=%d cap=%d changed=%s", attempts, max_attempts, changed)
+            self._record_repair(
+                round_index=round_index, target_kind=target_kind, target_id=target_id,
+                issue_codes=issue_codes, status="succeeded",
+            )
+        logger.info("booklet node repair round=%d attempts=%d cap=%d changed=%s", round_index, attempts, max_attempts, changed)
         if not changed:
             return draft, False
         # Missing nodes are inserted into plan order without moving baseline
@@ -1174,24 +1281,21 @@ async def verify_and_repair(notes: n.StructuredNotes, document: NormalizedDocume
             telemetry.note("verification_pre_gate", pre_gate)
     rounds = 1 if max_repair_rounds is None else max(1, min(int(max_repair_rounds), MAX_REPAIR_ROUNDS))
 
-    async def _cycle(draft: n.StructuredNotes) -> tuple[n.StructuredNotes, _Check]:
-        """One verify/repair/verify cycle over every actionable node."""
-        initial = await run.check(draft, reason=allow_semantic)
-        candidate, changed = await run.repair(draft, initial) if allow_repair else (draft, False)
-        if changed:
-            candidate = replace(candidate, quality_state=n.QUALITY_REPAIRED if candidate.quality_state == n.QUALITY_VERIFIED else candidate.quality_state)
-        check = await run.check(candidate, reason=allow_semantic) if changed else initial
-        return candidate, check
-
     draft = notes
-    edited, current = await _cycle(draft)
-    remaining = rounds - 1
-    while remaining > 0 and _repair_needed(current.report):
-        # Another round may still close residual gaps. The editorial preflight
-        # already ran once above and must not run again.
-        draft = edited
-        edited, current = await _cycle(draft)
-        remaining -= 1
+    current = await run.check(draft, reason=allow_semantic)
+    edited = draft
+    if allow_repair:
+        for round_index in range(1, rounds + 1):
+            if not _repair_needed(current.report):
+                break
+            candidate, changed = await run.repair(edited, current, round_index=round_index)
+            if not changed:
+                break
+            edited = replace(
+                candidate,
+                quality_state=n.QUALITY_REPAIRED if candidate.quality_state == n.QUALITY_VERIFIED else candidate.quality_state,
+            )
+            current = await run.check(edited, reason=allow_semantic)
     safe, withheld = _localize_unsafe(edited, current, run.source, strict=run.strict,
                                       fallback=router.settings.note_enable_deterministic_fallback)
     if not safe.sections:
@@ -1215,5 +1319,7 @@ async def verify_and_repair(notes: n.StructuredNotes, document: NormalizedDocume
         finalized = replace(fallback, quality_state=n.QUALITY_RECOVERED)
         final = await run.check(finalized, reason=False)
         withheld.append(_issue("source_only_fallback", "high", "No safe renderable draft remained; source text was retained.").issue)
-    logger.info("booklet verification issues=%d withheld=%d semantic_calls=%d", len(final.findings), len(withheld), run.semantic_attempts)
-    return with_report(finalized, final.report, strict=run.strict, extra=withheld)
+    final_report = replace(final.report, repair_attempts=tuple(run.repair_history))
+    logger.info("booklet verification issues=%d withheld=%d repair_attempts=%d semantic_calls=%d",
+                len(final.findings), len(withheld), len(run.repair_history), run.semantic_attempts)
+    return with_report(finalized, final_report, strict=run.strict, extra=withheld)

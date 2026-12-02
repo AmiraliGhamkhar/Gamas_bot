@@ -146,10 +146,14 @@ def diagnose(
         for f in failures
     ]
 
-    # Q6: which sections were repaired -> repairable issues that are no longer
-    # critical in the final report, plus the booklet-level REPAIRED state.
+    # Q6: which sections were repaired -> prefer explicit succeeded repair
+    # attempts recorded on the report, falling back to booklet-level REPAIRED
+    # state and downgraded repairable issues for legacy reports.
     repaired: list[str] = []
-    if getattr(notes, "quality_state", None) == "REPAIRED":
+    for target_id in getattr(report, "repaired_targets", ()) or ():
+        if target_id not in repaired:
+            repaired.append(target_id)
+    if not repaired and getattr(notes, "quality_state", None) == "REPAIRED":
         repaired.append("<booklet>")
     for issue in report.issues:
         if issue.code in REPAIRABLE_ISSUE_CODES and issue.severity not in ("critical", "high"):

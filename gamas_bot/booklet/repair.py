@@ -47,8 +47,7 @@ __all__ = [
 DEFAULT_REPAIR_ROUNDS = 4
 
 #: Issue codes that represent actionable, repairable gaps (coverage or factual).
-#: Mirrors ``_REPAIRABLE`` in ``booklet_verification`` plus the coverage codes
-#: that the repair pass can restore from quoted source items.
+#: Single logical set shared with ``booklet_verification.REPAIRABLE_ISSUE_CODES``.
 REPAIRABLE_ISSUE_CODES = frozenset(
     {
         "number_mismatch",
@@ -56,6 +55,8 @@ REPAIRABLE_ISSUE_CODES = frozenset(
         "date_mismatch",
         "unsupported_term",
         "unsupported_claim",
+        "unsupported_table",
+        "semantic_contradiction",
         "missing_number",
         "missing_date",
         "missing_term",
@@ -115,20 +116,16 @@ async def iterative_repair(
     rounds = _clamp_rounds(max_repair_rounds)
     current = notes
     report = getattr(current, "verification_report", None)
-    for index in range(rounds):
-        if not actionable_gaps(report):
-            break
+    if actionable_gaps(report):
         current = await verify_and_repair(
             current,
             document,
             plan,
             router,
             allow_repair=allow_repair,
-            before_verify=before_verify if index == 0 else None,
+            before_verify=before_verify,
+            max_repair_rounds=rounds,
         )
-        report = getattr(current, "verification_report", None)
-        if not actionable_gaps(report):
-            break
     if source_text is not None:
         require_full_coverage(current, source_text)
     return current

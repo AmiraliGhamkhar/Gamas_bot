@@ -301,7 +301,14 @@ async def generate(
         trace.coverage_unverifiable = True
     trace.final_stage = PipelineStage.FINAL_VERIFICATION.value
 
-    answer = diagnose(notes, normalized, plan, source_text=source_text)
+    existing_report = getattr(notes, "verification_report", None)
+    answer = diagnose(
+        notes,
+        normalized,
+        plan,
+        source_text=source_text,
+        report=existing_report,
+    )
     trace.verification = answer
     # Content-level coverage is reported next to the range invariant, never
     # instead of it and never averaged with it: the delivery decision below is

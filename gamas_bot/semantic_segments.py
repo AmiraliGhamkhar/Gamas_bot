@@ -1,9 +1,10 @@
 """Events and exact source intervals for topic-first booklet mapping."""
 from __future__ import annotations
 
+import json
 import re
 from bisect import bisect_left, bisect_right
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 
 from .document_model import PLAN_SCHEMA_VERSION, ContentPlan, NormalizedDocument, SourceRange
@@ -32,18 +33,66 @@ class SemanticUnit:
         return self.packed_titles or (self.title,)
 
 
+def chapter_map_for_plan(plan: ContentPlan) -> dict[str, str]:
+    """Map each planned topic ID to its chapter ID from Global Outline or plan hierarchy.
+
+    Handles malformed or incomplete ``global_outline`` metadata safely by
+    falling back to each topic's root ``parent_id`` (or its own ``topic.id``).
+    """
+    result: dict[str, str] = {}
+    raw_outline = dict(plan.metadata).get("global_outline")
+    if raw_outline:
+        try:
+            artifact = json.loads(raw_outline)
+            outline = artifact.get("outline") if isinstance(artifact, dict) else None
+            chapters = outline.get("chapters") if isinstance(outline, dict) else None
+            if isinstance(chapters, list):
+                by_title = {topic.title: topic.id for topic in plan.topics if topic.title}
+                for ch_idx, chapter in enumerate(chapters, 1):
+                    if not isinstance(chapter, dict):
+                        continue
+                    ch_id = str(chapter.get("id") or f"ch{ch_idx:02d}").strip()
+                    for item in chapter.get("topics") or ():
+                        if not isinstance(item, dict):
+                            continue
+                        tid = item.get("id")
+                        if isinstance(tid, str) and tid:
+                            result[tid] = ch_id
+                        else:
+                            title = str(item.get("title") or "").strip()
+                            if title and title in by_title:
+                                result[by_title[title]] = ch_id
+        except (ValueError, TypeError, KeyError):
+            result.clear()
+
+    by_id = {topic.id: topic for topic in plan.topics}
+    for topic in plan.topics:
+        if topic.id in result:
+            continue
+        root = topic
+        seen: set[str] = {root.id}
+        while root.parent_id and root.parent_id in by_id and root.parent_id not in seen:
+            root = by_id[root.parent_id]
+            seen.add(root.id)
+        result[topic.id] = root.id
+    return result
+
+
 def pack_semantic_units(
     source: SemanticSource,
     units: Sequence[SemanticUnit],
     *,
     target_chars: int,
     fits: Callable[[str], bool] | None = None,
+    chapter_by_topic: Mapping[str, str] | None = None,
 ) -> list[SemanticUnit]:
     """Pack consecutive small units in source order up to ``target_chars``.
 
     Preserves exact contiguous source offsets and every ``source_block_id``
     while keeping the request count bounded (typically 1–3 calls for sources up
     to ~50k chars instead of one request per page, slide, or short topic).
+    When ``chapter_by_topic`` is supplied, units from different chapters are
+    never packed into the same generation unit.
     """
     if target_chars <= 0 or len(units) <= 1:
         return list(units)
@@ -85,7 +134,11 @@ def pack_semantic_units(
         end = unit.source_range.end_offset
         contiguous = unit.source_range.start_offset == prev_end
         within_target = end - start <= target_chars
-        if contiguous and within_target and (fits is None or fits(source.text[start:end])):
+        same_chapter = (
+            chapter_by_topic is None
+            or chapter_by_topic.get(group[0].topic_id) == chapter_by_topic.get(unit.topic_id)
+        )
+        if contiguous and within_target and same_chapter and (fits is None or fits(source.text[start:end])):
             group.append(unit)
         else:
             packed.append(flush(group))
@@ -138,6 +191,42 @@ _PARAGRAPH = re.compile(r"\n[ \t]*\n+")
 _LINE = re.compile(r"\n")
 _SPACE = re.compile(r"\s+")
 
+# Continuation markers indicating that the text immediately following a cut
+# belongs to the preceding educational unit (example, mechanism step,
+# comparison, explanation/elaboration, or Markdown table row).
+_CONTINUATION_START = re.compile(
+    r"^\s*(?:"
+    # Examples following a concept/definition
+    r"(?:مثال|برای\s+مثال|به\s+عنوان\s+مثال|مثلاً|مثلا|نمونه\s*[:：]|"
+    r"example\s*[:：]|for\s+example\b|e\.g\.)|"
+    # Mechanism / procedure steps (step 2+, numbered continuations, sequential adverbs)
+    r"(?:مرحله[ٔ‌ی]?\s*(?:[۲-۹]|[1-9]\d|[2-9]|دوم|سوم|چهارم|پنجم|بعدی|نهایی)|"
+    r"(?:گام|قدم)\s*(?:[۲-۹]|[1-9]\d|[2-9]|دوم|سوم|چهارم|پنجم|بعدی)|"
+    r"step\s*(?:[2-9]|[1-9]\d)|"
+    r"(?:[۲-۹]|[1-9]\d|[2-9])\s*[.)\-–:]\s+|"
+    r"(?:سپس|پس\s+از\s+آن|در\s+مرحله[ٔ‌ی]?\s+بعد|در\s+ادامه|نهایتاً|در\s+نهایت)\b|"
+    r"(?:then|next|after\s+that|subsequently|finally)[,\s])|"
+    # Comparisons & contrasts
+    r"(?:در\s+مقایسه\s+با|برخلاف|در\s+مقابل|اما\s+در|تفاوت\s+(?:آن|این|اصلی)|"
+    r"in\s+contrast\b|whereas\b|compared\s+(?:to|with)\b|unlike\b)|"
+    # Explanations / causal elaborations
+    r"(?:یعنی|به\s+عبارت\s+دیگر|علت\s+این|زیرا|چون|بنابراین|در\s+نتیجه|"
+    r"that\s+is\b|in\s+other\s+words\b|because\b|therefore\b|thus\b)|"
+    # Markdown table row continuation
+    r"\|)" ,
+    re.IGNORECASE,
+)
+
+
+def _breaks_educational_unit(text: str, cut: int) -> bool:
+    """Return True if cutting at ``cut`` splits an example, step, comparison, explanation, or table."""
+    if cut <= 0 or cut >= len(text):
+        return False
+    following = text[cut:cut + 120]
+    if _CONTINUATION_START.match(following):
+        return True
+    return False
+
 
 class SemanticSource:
     """Indexes the canonical source once so subdivisions preserve actual block IDs."""
@@ -163,7 +252,8 @@ class SemanticSource:
 
     def _cut(self, start: int, end: int, target: int, *, minimum: int) -> int:
         """Rightmost strong boundary near the fitted limit, then a finer cut."""
-        left = bisect_left(self.starts, minimum)
+        relaxed_min = start + max(1, (target - start) // 3)
+        left = bisect_left(self.starts, min(minimum, relaxed_min))
         right = bisect_right(self.starts, target)
         at_blocks = [block.start_offset for block in self.blocks[left:right]]
         strong = [block.start_offset for block in self.blocks[left:right]
@@ -181,9 +271,21 @@ class SemanticSource:
             (start + match.end() for match in _SPACE.finditer(text)),
         )
         for cuts in candidates:
-            best = max((cut for cut in cuts if minimum <= cut <= target and start < cut < end), default=0)
-            if best:
-                return best
+            all_cuts = [cut for cut in cuts if relaxed_min <= cut <= target and start < cut < end]
+            if not all_cuts:
+                continue
+            strict_valid = [cut for cut in all_cuts if cut >= minimum]
+            cohesive = [cut for cut in strict_valid if not _breaks_educational_unit(self.text, cut)]
+            if cohesive:
+                return max(cohesive)
+            # If every cut in [minimum, target] would split an educational unit
+            # (example, step, comparison, explanation, or table), allow backing
+            # up slightly to relaxed_min to keep the educational unit intact.
+            relaxed_cohesive = [cut for cut in all_cuts if not _breaks_educational_unit(self.text, cut)]
+            if relaxed_cohesive:
+                return max(relaxed_cohesive)
+            if strict_valid:
+                return max(strict_valid)
         return target
 
     def subunit(self, unit: SemanticUnit, start: int, end: int, overlap_chars: int) -> SemanticUnit:
