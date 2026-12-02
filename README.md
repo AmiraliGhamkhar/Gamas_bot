@@ -18,7 +18,7 @@ python -m gamas_bot
 ```
 
 ## Documentation
-- [Windows setup](docs/WINDOWS.md) · [cPanel setup](docs/CPANEL.md)
+- [Deployment](docs/DEPLOYMENT.md) — cPanel, Windows, Mini App, health checks, smoke tests
 - [Providers and routing](docs/PROVIDERS.md): default models are `deepseek-v4.1-flash`, `gemini-3.5-flash-lite`, and `nvidia/nemotron-3.5-super-vl:free`.
 - [Docs Index](docs/README.md)
 - [Architecture](ARCHITECTURE.md)

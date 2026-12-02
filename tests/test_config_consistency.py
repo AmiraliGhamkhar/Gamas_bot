@@ -181,8 +181,7 @@ STT_DOC_PAGES = (
     "docs/PROVIDERS.md",
     "docs/CONFIGURATION.md",
     "docs/TROUBLESHOOTING.md",
-    "docs/CPANEL.md",
-    "docs/WINDOWS.md",
+    "docs/DEPLOYMENT.md",
     ".env.example",
 )
 
@@ -421,8 +420,7 @@ class DocumentationNavigationTests(unittest.TestCase):
         for index in (REPO_ROOT / "README.md", REPO_ROOT / "docs" / "README.md"):
             text = index.read_text(encoding="utf-8")
             for guide in (
-                "WINDOWS.md",
-                "CPANEL.md",
+                "DEPLOYMENT.md",
             ):
                 with self.subTest(index=index.name, guide=guide):
                     self.assertIn(guide, text)

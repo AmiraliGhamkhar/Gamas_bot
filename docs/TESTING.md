@@ -161,5 +161,5 @@ repeat with `--fault --jobs 3` to exercise bounded retries, fallback and
 incomplete repair. This benchmark fakes model replies but uses real routing,
 quota, verification and PDF/Word rendering. Estimated tokens, timing, peak RSS
 and exact source-key scores describe only the synthetic workload. The
-[Phase 8 technical report](../AUDIT/PHASE_8_ROLLOUT.md) is a **historical
+[Phase 8 technical report](archive/AUDIT_PHASE_8_ROLLOUT.md) is a **historical
 snapshot** of one earlier checkout; re-measure before quoting its numbers.

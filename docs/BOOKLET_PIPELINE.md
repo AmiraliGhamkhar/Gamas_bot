@@ -163,6 +163,8 @@ turns that into two explicit artifacts:
 equal `[0, N]`; `CoverageMap.assert_complete()` raises `SourceCoverageError`
 otherwise.
 
+> **Tracing note.** `pipeline.generate()` re-derives the deterministic plan via `plan_from_document()` for its trace and Coverage Map stage. So `trace.plan_topics` reflects the deterministic plan's topic count, and `trace.global_outline_generated` checks that deterministic plan's metadata (`"global_outline"` key) — it is not, by itself, proof that the outline ran during generation. The outline-derived plan is authoritative inside `_structure_booklet` (section generation), while `generate()` uses the deterministic plan for trace/coverage-map bookkeeping.
+
 ### 2.5 Semantic Units
 
 `gamas_bot/semantic_segments.py` turns the plan into `SemanticUnit`s. Each unit
@@ -416,10 +418,20 @@ Each round is one verify/repair/verify cycle
 **every** identified node once, so a round never handles only the first few
 gaps.
 
-The loop is bounded by `MAX_REPAIR_ROUNDS` (`booklet_verification`, hard
-limit `8`) and by the operator setting `NOTE_MAX_REPAIR_ROUNDS`
-(`config.DEFAULT_NOTE_MAX_REPAIR_ROUNDS`, default `1` = the historical single
-pass; the historical provider-call behaviour is unchanged at the default).
+Two bounded knobs control it:
+
+* `MAX_REPAIR_ROUNDS` = `8` (`booklet_verification`) is the hard safety cap on
+  verify/repair iterations.
+* `NOTE_MAX_REPAIR_ROUNDS` (`config.DEFAULT_NOTE_MAX_REPAIR_ROUNDS`, default
+  `1`) is the operator budget forwarded to `verify_and_repair`. At the default
+  `1` the pipeline runs the historical single pass; a value above `1` allows
+  up to that many rounds, hard-capped by `MAX_REPAIR_ROUNDS`.
+
+A separate public helper, `booklet.repair.iterative_repair`, runs its own
+bounded loop (default `DEFAULT_REPAIR_ROUNDS = 4`) and additionally enforces
+`require_full_coverage`. It is exposed for callers that want the full
+verify→repair→verify loop with a final coverage assertion, but it is **not**
+the default `generate()` path — `generate()` uses `verify_and_repair` directly.
 
 The loop stops early when the verification report no longer holds an actionable
 gap. Actionable codes are `_REPAIRABLE` in `booklet_verification`:
@@ -501,14 +513,23 @@ equivalent to a fully synthesised scientific section:
 | `DEGRADED` | generated, but some evidence is missing. |
 | `RECOVERED` | the deterministic fallback supplied the missing content. |
 
-A fallback section preserves the source information, but it is recorded as
-fallback in `failed_sections` (with `error_type` and `recovered=True`), in the
-`quality_state`, and in the telemetry. It is never counted as a successful
-model-generated section.
+There is no `SUCCESS`/`PARTIAL`/`FAILED` status enum. The delivery verdict is
+the booklet's `quality_state` (table above) together with
+`VerificationAnswer.passed` (§7). A `VERIFIED` or `REPAIRED` booklet that
+passed verification is treated as delivered; `DEGRADED` and `RECOVERED` are
+safe partial deliveries.
+
+Section-level failures during generation are recorded in `failed_sections`
+(each with `topic_id`, `source_range`, `error_type` and `recovered`). The
+whole-source deterministic fallback booklet
+(`gamas_bot.booklet.fallback.deterministic_fallback_notes`) gets
+`quality_state = RECOVERED`: it preserves source text, is not counted as a
+successful model-generated section, and does not itself populate
+`failed_sections`.
 
 When `note_enable_deterministic_fallback` is false, a provider failure raises
-`SectionGenerationError` instead of substituting a fallback — an incomplete
-booklet is never presented as complete.
+instead of substituting a fallback — an incomplete booklet is never presented
+as complete.
 
 ---
 
@@ -608,4 +629,4 @@ python -m pytest tests/test_booklet_coverage_invariant.py \
 * [CONFIGURATION.md](CONFIGURATION.md) — every setting, including the limit classes.
 * [PROVIDERS.md](PROVIDERS.md) — the model routes and their budgets.
 * [FEATURES.md](FEATURES.md) — what the user sees.
-* `AUDIT/` — historical audits. **Not** the current source of truth.
+* `archive/` — historical audits and superseded reports. **Not** the current source of truth.
