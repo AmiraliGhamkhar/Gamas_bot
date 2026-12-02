@@ -47,6 +47,8 @@ if TYPE_CHECKING:
     from gamas_bot.notes import StructuredNotes
     from gamas_bot.config import Settings
 
+    from .completeness import BookletCompleteness
+
 __all__ = ["PipelineStage", "PipelineTrace", "generate"]
 
 
@@ -90,6 +92,10 @@ class PipelineTrace:
     repaired: bool = False
     recovered: bool = False
     verification: VerificationAnswer | None = None
+    #: Semantic and detail coverage for the delivered booklet. Kept beside the
+    #: range summary so a complete range map is never read as a complete
+    #: booklet.
+    completeness: "BookletCompleteness | None" = None
     final_stage: str = PipelineStage.INPUT.value
     failure: str | None = None
 
@@ -118,6 +124,7 @@ class PipelineTrace:
             "repaired": self.repaired,
             "recovered": self.recovered,
             "verification": self.verification.as_dict() if self.verification is not None else None,
+            "completeness": self.completeness.as_dict() if self.completeness is not None else None,
             "final_stage": self.final_stage,
             "failure": self.failure,
         }
@@ -296,6 +303,10 @@ async def generate(
 
     answer = diagnose(notes, normalized, plan, source_text=source_text)
     trace.verification = answer
+    # Content-level coverage is reported next to the range invariant, never
+    # instead of it and never averaged with it: the delivery decision below is
+    # unchanged, so this adds traceability without weakening a gate.
+    trace.completeness = answer.completeness
     trace.repaired = answer.repaired_sections and answer.passed or getattr(notes, "quality_state", None) == "REPAIRED"
     trace.recovered = getattr(notes, "quality_state", None) == "RECOVERED"
     return notes

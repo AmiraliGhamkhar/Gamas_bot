@@ -413,7 +413,8 @@ class PromptTests(unittest.TestCase):
             "پوشش آموزشی",  # ۱-۲
             "انسجام ساختاری",  # ۱-۳
             "خروجی JSON مطلق",  # ۱-۴
-            "فشرده‌سازی: در بیان، نه در محتوا",  # ۲
+            "پرهیز از حشو و تکرار",  # ۲ — the heading no longer reads "compress"
+            "حذف حشو، نه حذف محتوا",  # ۲-۱ — the body/content boundary
             "هیچ عدد، واحد، درصد، دوز، بازه، تاریخ یا علامت اختصاری",  # ۳-۱
             "مقدار مشتق‌شده",  # ۳-۱ / ۸-۴
             "نیم‌فاصله (U+200C)",  # ۳-۳
@@ -468,7 +469,7 @@ class PromptTests(unittest.TestCase):
         for phrase in (
             "بخش i از n", "موضوع همین بخش", "ادامه", "عنوان بخش پیشین",
             "summary، key_points،", "فقط برای همین بخش", "وانمود نکنید",
-            "summary را در یک", "یا دو جمله نگه دارید",
+            "۶-۳-۱)", "هرگز به بدنهٔ بخش",  # the length cap is scoped to summary
             "فقط متن خامِ", "منبع استخراج است", "پنجره‌های همسایه فقط برای جهت‌یابی‌اند",
         ):
             with self.subTest(phrase=phrase):

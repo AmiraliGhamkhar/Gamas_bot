@@ -2002,9 +2002,11 @@ def _section_prompt_metadata(
     scoped = packed_topics or (topic,)
     terms: list[str] = []
     numbers: list[str] = []
+    dimensions: list[str] = []
     for item in scoped:
         terms.extend(item.critical_terms)
         numbers.extend(item.important_numbers)
+        dimensions.extend(item.required_dimensions)
     if source_body:
         terms = [term for term in terms if term in source_body]
         numbers = [number for number in numbers if number in source_body]
@@ -2013,6 +2015,13 @@ def _section_prompt_metadata(
         must_preserve["terms"] = tuple(dict.fromkeys(terms))
     if numbers:
         must_preserve["numbers"] = tuple(dict.fromkeys(numbers))
+    # The dimensions the plan derived from the source are a *minimum* content
+    # contract, not a hint. They travel next to ``must_preserve`` for the same
+    # reason: the writer must not have to rediscover, on its own, that this
+    # range explains a mechanism, carries an example, or states an exception.
+    required_dimensions = tuple(dict.fromkeys(dimensions))
+    if required_dimensions:
+        must_preserve["dimensions"] = required_dimensions
     payload: dict[str, object] = {
         "topic": {"id": topic.id, "title": topic.title, "parent_id": topic.parent_id,
                   "dimensions_if_evidenced": topic.required_dimensions,

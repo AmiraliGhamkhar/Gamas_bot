@@ -115,6 +115,7 @@ files = [
     "gamas_bot/booklet_telemetry.py",
     "gamas_bot/booklet_verification.py",
     "gamas_bot/booklet/__init__.py",
+    "gamas_bot/booklet/completeness.py",
     "gamas_bot/booklet/coverage.py",
     "gamas_bot/booklet/fallback.py",
     "gamas_bot/booklet/gate.py",
