@@ -49,7 +49,7 @@ tail -n 80 data/logs/launcher.err
 | Metadata probe passes, generation fails | Different checks — only `--generate` proves generation, and it costs quota |
 | Gemini HTTP 400 `INVALID_ARGUMENT` with structured output | Set `NOTE_STRUCTURED_OUTPUT=0` (tested profile), restart, re-probe; one bounded schema-dropping retry exists |
 | Legacy provider settings warning | Removed-provider keys/slots are ignored from both environment and `.env`; configure only Gemini, AvalAI or OpenRouter. Never paste keys into diagnostics |
-| Provider order looks wrong after editing `.env` | `--show-config` shows the configured chain; task policy may reorder primaries and OpenRouter stays last. Clear the legacy `NOTE_*` slot if it is no longer wanted |
+| Provider order looks wrong after editing `.env` | `--show-config` shows the configured chain; task policy may reorder primaries and OpenRouter stays last. Only dedicated provider settings are active; removed generic `NOTE_*` settings are ignored |
 | Persian Deepgram error | Use `STT_LANGUAGE=fa` with `DEEPGRAM_MODEL=nova-3` |
 | `unsupported_claims` appears in a note audit | A generated sentence has little source vocabulary. The pipeline repairs or removes it, re-audits, and uses the source-only fallback if needed; an unsafe draft is never rendered. Check `note repair` and `note audit outcome` counts |
 | `error_kind=notes_incomplete` or `booklet_partial` but the booklet exists | The bounded repair could not restore every source number/term, or several safe-result notices were aggregated. The booklet is delivered as `partial` on purpose; check `note delivered incomplete reason=…` |
@@ -61,7 +61,7 @@ tail -n 80 data/logs/launcher.err
 | Provider error has no useful reason | Failure lines can include `detail=`: HTTP status, error code and request id, reduced to printable ASCII. Provider wording that is not ASCII is dropped on purpose, because it may be echoed lecture text. The user-facing text intentionally keeps class names only |
 | Job appears stuck in `validating_notes` / `compiling_notes` | Those are real stages, not queue stalls: the note pipeline reports them while it audits evidence and runs the editorial compile. Repair is bounded to two attempts, then the gate decides. `compiling_notes` is only reported when the compile will actually run, so `NOTE_COMPILE=false` never shows it |
 | Speechmatics 403 | Two different causes now read differently: «دسترسی حساب … مجاز نیست» means subscription/permission, «اعتبارنامه را نپذیرفت» means the key itself. Both put the provider on cooldown and fail over to the next `STT_PROVIDERS` entry |
-| Long provider timeouts on a slow free tier | Keep the conservative output budget; adjust `NOTE_REQUEST_TIMEOUT_SECONDS` only with evidence. Dispatch never hedges, even with a stale nonzero hedge setting |
+| Long provider timeouts on a slow free tier | Keep the conservative output budget; adjust `NOTE_REQUEST_TIMEOUT_SECONDS` only with evidence. An ambiguous timeout stops automatic retry and failover to avoid duplicate generation |
 
 ## Documents and Office
 

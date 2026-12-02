@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import replace
 
 from gamas_bot.document_model import NormalizedDocument, plan_from_document
@@ -110,25 +109,17 @@ def test_long_section_splits_within_outline_topic_preserving_provenance() -> Non
         assert prev.source_range.end_offset == curr.source_range.start_offset
 
 
-def test_pack_semantic_units_respects_global_outline_chapters_and_handles_malformed_outline() -> None:
+def test_pack_semantic_units_respects_canonical_plan_chapters_and_parent_fallback() -> None:
     text = "# فصل اول\nمحتوای فصل اول.\n\n# فصل دوم\nمحتوای فصل دوم."
     doc = NormalizedDocument.from_source_text(text)
     plan = plan_from_document(doc)
     assert len(plan.topics) >= 2
     t1, t2 = plan.topics[0], plan.topics[1]
 
-    outline_artifact = {
-        "units": [],
-        "outline": {
-            "chapters": [
-                {"id": "ch01", "title": "فصل اول", "topics": [{"id": t1.id, "title": t1.title}]},
-                {"id": "ch02", "title": "فصل دوم", "topics": [{"id": t2.id, "title": t2.title}]},
-            ]
-        },
-    }
     plan_with_outline = replace(
         plan,
-        metadata=(("global_outline", json.dumps(outline_artifact, ensure_ascii=False)),),
+        topics=(replace(t1, chapter_id="ch01", chapter_title="فصل اول"),
+                replace(t2, chapter_id="ch02", chapter_title="فصل دوم"), *plan.topics[2:]),
     )
     source = SemanticSource(doc)
     units = build_semantic_topics(doc, plan_with_outline)
@@ -141,10 +132,6 @@ def test_pack_semantic_units_respects_global_outline_chapters_and_handles_malfor
     assert len(packed) == len(units)
     assert "".join(source.body(u) for u in packed) == doc.text
 
-    # Malformed global_outline JSON falls back safely without raising
-    malformed_plan = replace(
-        plan,
-        metadata=(("global_outline", "{not-valid-json"),),
-    )
-    fallback_map = chapter_map_for_plan(malformed_plan)
+    # Without explicit chapter IDs, the parent hierarchy remains a safe fallback.
+    fallback_map = chapter_map_for_plan(plan)
     assert set(fallback_map) == {t.id for t in plan.topics}

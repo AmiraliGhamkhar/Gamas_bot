@@ -150,7 +150,7 @@ class StreamingTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(session.calls[0]["json"]["stream"])
 
     async def test_streaming_stops_reading_as_soon_as_the_body_cap_is_crossed(self):
-        settings = routed_settings(note_ttfb_timeout=0.5, note_hedge_after=0.0)
+        settings = routed_settings(note_ttfb_timeout=0.5)
         route = note_routes(settings)[0]
         response = StreamingResponse([
             sse(delta("first")),
@@ -171,7 +171,7 @@ class StreamingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.content.read_count, 1)
 
     async def test_zero_ttfb_timeout_disables_the_first_byte_guard(self):
-        settings = routed_settings(note_ttfb_timeout=0.0, note_hedge_after=0.0)
+        settings = routed_settings(note_ttfb_timeout=0.0)
         route = note_routes(settings)[0]
         session = DispatchSession([
             ("api.avalai.ir", StreamingResponse([
@@ -321,10 +321,12 @@ class StreamingTests(unittest.IsolatedAsyncioTestCase):
             ("avalai", lambda: StreamingResponse([], hang_first=True)),
             ("openrouter", lambda: StreamingResponse(list(backup_lines))),
         ])
-        result = await complete(
-            session, settings, system="S", user="U",
-        )
-        self.assertEqual(result, "backup")
+        with self.assertRaises(LLMTransientError) as caught:
+            await complete(
+                session, settings, system="S", user="U",
+            )
+        self.assertTrue(caught.exception.may_have_completed)
+        self.assertEqual(len(session.calls), 1)
         avalai_calls = [c for c in session.calls if "api.avalai.ir" in c["url"]]
         self.assertEqual(len(avalai_calls), 1)
 
@@ -333,9 +335,8 @@ class ShippedDefaultWiringTests(unittest.IsolatedAsyncioTestCase):
     """The defaults a fresh install really has must reach the transport.
 
     ``ShippedDefaultTests`` pins the numbers; these tests prove the numbers are
-    wired: a default install streams (25 s first-byte guard) while still asking
-    for the schema, and a cheap first provider is *not* doubled by the 60 s
-    hedge because it finishes long before the delay.
+    wired: a default install streams (60 s first-byte guard) while still asking
+    for the schema, and a successful first provider does not consult fallback.
     """
 
     def settings(self, **extra):
@@ -370,11 +371,9 @@ class ShippedDefaultWiringTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(sent["stream"])
         self.assertEqual(sent["response_format"]["type"], "json_schema")
 
-    async def test_the_default_install_never_hedges_a_healthy_request(self):
-        """Hedging is disabled at the shipped default (NOTE_HEDGE_AFTER_SECONDS=0):
-        a cheap first provider answers alone and the fallback is never consulted."""
+    async def test_primary_success_does_not_consult_fallback(self):
+        """A successful primary returns without starting a second generation."""
         settings = self.settings()
-        self.assertEqual(settings.note_hedge_after, 0.0)
         self.assertEqual(settings.note_concurrency, 3)
         lines = [sse(delta("fast", finish="stop")), b"data: [DONE]"]
         session = DispatchSession([("api.avalai.ir", lambda: StreamingResponse(lines))])
@@ -383,22 +382,17 @@ class ShippedDefaultWiringTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(session.calls), 1)
 
 
-class NoHedgingTests(unittest.IsolatedAsyncioTestCase):
-    """Healthy calls never race a backup, even with a stale nonzero hedge knob.
-
-    Patch only the provider I/O boundary: public dispatch, local capacity and
-    the real temporary SQLite quota ledger all run normally.
-    """
+class SerialFailoverTests(unittest.IsolatedAsyncioTestCase):
+    """Fallback begins only after the selected route has stopped and released."""
 
     async def asyncSetUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
 
-    def settings(self, name, *, hedge_after=0.001):
+    def settings(self, name):
         return routed_settings(
             db_path=self.root / f"{name}.sqlite3",
-            note_hedge_after=hedge_after,
             llm_primary_max_in_flight=1,
             llm_fallback_max_in_flight=1,
         )
@@ -416,41 +410,40 @@ class NoHedgingTests(unittest.IsolatedAsyncioTestCase):
             object(), settings, system="Synthetic instruction", user="Synthetic lesson",
         )
 
-    async def test_slow_healthy_primary_is_not_hedged_with_default_or_stale_knob(self):
+    async def test_slow_healthy_primary_is_not_raced_with_fallback(self):
         for entry, seam in (("complete", "_complete_on_route"), ("complete_json", "_complete_json_on_route")):
-            for delay in (0.0, 0.001):
-                with self.subTest(entry=entry, hedge_after=delay):
-                    settings = self.settings(f"{entry}-{delay}", hedge_after=delay)
-                    entered, release = asyncio.Event(), asyncio.Event()
-                    calls = []
-                    expected = {"ok": True} if entry == "complete_json" else "primary answer"
+            with self.subTest(entry=entry):
+                settings = self.settings(entry)
+                entered, release = asyncio.Event(), asyncio.Event()
+                calls = []
+                expected = {"ok": True} if entry == "complete_json" else "primary answer"
 
-                    async def provider(route, *_args, calls=calls, entered=entered, release=release, expected=expected, **_kwargs):
-                        calls.append(route.slug)
-                        if route.slug == "avalai":
-                            entered.set()
-                            await release.wait()
-                        return expected
+                async def provider(route, *_args, calls=calls, entered=entered, release=release, expected=expected, **_kwargs):
+                    calls.append(route.slug)
+                    if route.slug == "avalai":
+                        entered.set()
+                        await release.wait()
+                    return expected
 
-                    with mock.patch.object(llm, seam, side_effect=provider):
-                        job = asyncio.create_task(self.invoke(entry, settings))
-                        try:
-                            await asyncio.wait_for(entered.wait(), timeout=2.0)
-                            # Let several stale hedge deadlines elapse while
-                            # the first provider still owns its slot.
-                            await asyncio.sleep(0.03)
-                            self.assertEqual(calls, ["avalai"])
-                            self.assertFalse(job.done())
-                            self.assertEqual(pool_for("llm", settings).in_flight("openrouter"), 0)
-                            release.set()
-                            self.assertEqual(await asyncio.wait_for(job, timeout=2.0), expected)
-                        finally:
-                            release.set()
-                            if not job.done():
-                                job.cancel()
-                            await asyncio.gather(job, return_exceptions=True)
-                    self.assertEqual(calls, ["avalai"])
-                    self.assert_released(settings)
+                with mock.patch.object(llm, seam, side_effect=provider):
+                    job = asyncio.create_task(self.invoke(entry, settings))
+                    try:
+                        await asyncio.wait_for(entered.wait(), timeout=2.0)
+                        # While the first provider owns its slot, no backup
+                        # request is started concurrently.
+                        await asyncio.sleep(0.03)
+                        self.assertEqual(calls, ["avalai"])
+                        self.assertFalse(job.done())
+                        self.assertEqual(pool_for("llm", settings).in_flight("openrouter"), 0)
+                        release.set()
+                        self.assertEqual(await asyncio.wait_for(job, timeout=2.0), expected)
+                    finally:
+                        release.set()
+                        if not job.done():
+                            job.cancel()
+                        await asyncio.gather(job, return_exceptions=True)
+                self.assertEqual(calls, ["avalai"])
+                self.assert_released(settings)
 
     async def test_backup_starts_only_after_primary_failure_and_slot_release(self):
         for entry, seam in (("complete", "_complete_on_route"), ("complete_json", "_complete_json_on_route")):

@@ -13,7 +13,8 @@ from unittest import mock
 from gamas_bot import llm
 from gamas_bot.bot_jobs import JobPipelineMixin
 from gamas_bot.jobs import Job
-from gamas_bot.notes import MAX_NOTE_REPAIR_ATTEMPTS, structure_document
+from gamas_bot.config import MAX_NOTE_REPAIR_BUDGET
+from gamas_bot.notes import structure_document
 from tests.support import make_settings
 
 CLEAN_LECTURE = (
@@ -91,8 +92,9 @@ class FinalAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch("gamas_bot.notes.complete_json", new=fake_complete_json):
             notes = await structure_document(source, settings, object())
         self.assertTrue(notes.has_content)
-        self.assertLessEqual(repair_calls, MAX_NOTE_REPAIR_ATTEMPTS)
+        self.assertLessEqual(repair_calls, MAX_NOTE_REPAIR_BUDGET)
         self.assertEqual(repair_calls, 1)  # multiple issues on one node never trigger a second edit
+        self.assertEqual(notes.verification_report.repair_calls, 1)
 
 
 class JobStageReportingTests(unittest.IsolatedAsyncioTestCase):

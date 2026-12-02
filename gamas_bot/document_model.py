@@ -15,11 +15,13 @@ The document pipeline conceptually flows through four stable shapes::
 No DOCX, PDF, HTML or Markdown is ever the canonical representation; those are
 inputs (extraction) or outputs (rendering) only.
 
-This module is *representation plus small adapters*. It contains no LLM calls,
-no rendering and no planner logic: ``plan_from_document`` is a deterministic
-structural default that preserves order and complete source coverage until a
-real planning stage replaces it, and ``notes_from_sections`` simply assembles
-sections into the existing :class:`~gamas_bot.notes.StructuredNotes` model.
+This module is *representation plus small adapters*. It contains no LLM calls
+or rendering. ``plan_from_document`` is an explicit deterministic fallback
+helper returning the same canonical ``ContentPlan`` type; the booklet pipeline
+uses ``booklet.planning.build_content_plan`` to prefer the Global Outline and
+only build that fallback when no planner route exists or outline generation
+fails. ``notes_from_sections`` simply assembles sections into the existing
+:class:`~gamas_bot.notes.StructuredNotes` model.
 
 Design rules (mirroring the project's existing conventions):
 
@@ -683,6 +685,9 @@ class PlanTopic:
     required_dimensions: tuple[str, ...] = ()
     duplicate_of: str | None = None
     repeated_title_of: str | None = None
+    #: Global Outline chapter identity/title, retained without a parallel outline model.
+    chapter_id: str = ""
+    chapter_title: str = ""
 
     @property
     def id(self) -> str:
@@ -720,6 +725,8 @@ class PlanTopic:
             "required_dimensions": list(self.required_dimensions),
             "duplicate_of": self.duplicate_of,
             "repeated_title_of": self.repeated_title_of,
+            "chapter_id": self.chapter_id,
+            "chapter_title": self.chapter_title,
         })
         return result
 
@@ -748,6 +755,9 @@ class PlanTopic:
         for key in ("parent_id", "duplicate_of", "repeated_title_of"):
             if payload.get(key) is not None and not isinstance(payload[key], str):
                 raise ValueError(f"{key} must be a string or null")
+        for key in ("chapter_id", "chapter_title"):
+            if key in payload and not isinstance(payload[key], str):
+                raise ValueError(f"{key} must be text")
         for key in ("parent_id", "source_block_ids", "source_ranges", "important_facts", "critical_terms",
                     "important_numbers", "required_dimensions"):
             if key not in payload:
@@ -770,6 +780,8 @@ class PlanTopic:
             required_dimensions=_plan_strings(payload, "required_dimensions"),
             duplicate_of=payload.get("duplicate_of"),
             repeated_title_of=payload.get("repeated_title_of"),
+            chapter_id=str(payload.get("chapter_id") or ""),
+            chapter_title=str(payload.get("chapter_title") or ""),
         )
 
 
@@ -828,6 +840,8 @@ class ContentPlan:
                 problems.append(f"duplicate topic id: {topic_id}" if topic_id in seen else "empty topic id")
             if not topic.title.strip():
                 problems.append(f"topic {topic_id} has no title")
+            if bool(topic.chapter_id.strip()) != bool(topic.chapter_title.strip()):
+                problems.append(f"topic {topic_id} has incomplete chapter identity")
             for dependency in topic.depends_on:
                 if dependency not in known_topics:
                     problems.append(f"topic {topic_id} depends on unknown topic {dependency}")
@@ -945,7 +959,11 @@ class ContentPlan:
 def plan_from_document(
     document: NormalizedDocument, *, depth: str = DEFAULT_PLAN_DEPTH
 ) -> ContentPlan:
-    """Build and validate the canonical plan without a model request."""
+    """Build the deterministic fallback ``ContentPlan`` without a model request.
+
+    Normal pipeline orchestration should call ``booklet.planning.build_content_plan``
+    so the Global Outline is used whenever a planner route is available.
+    """
     from .booklet.planning import build_deterministic_plan
 
     return build_deterministic_plan(document, depth=depth)

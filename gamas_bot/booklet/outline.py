@@ -1,43 +1,20 @@
-"""Global Outline as an explicit, authoritative planning stage.
+"""Global Outline generation into the canonical :class:`ContentPlan`.
 
-Requirement #7: the project already contains Global Outline functionality. This
-module does **not** replace it -- it makes it explicit and authoritative as a
-planning artifact while keeping the canonical source authoritative.
-
-Two artifacts are produced here:
-
-``OutlinePlan``
-    The flattened, validated outline: one entry per planned section with the
-    fields the downstream generator needs -- ``section_id``, ``title``,
-    ``topic``, ``source_start``, ``source_end``, ``key_concepts``,
-    ``dependencies`` and ``expected_content``. The outline *organizes* the
-    source; it never invents source content.
-
-``CoverageMap``
-    The explicit map from planned sections to canonical source intervals. Its
-    union MUST equal ``[0, N]``. This is the artefact the Coverage Map stage
-    of the pipeline consumes and the Final Verification stage re-checks.
-
-The canonical source remains the source of truth; the Global Outline is the
-*planning* source of truth.
-
-This module is also the canonical home of the LLM outline generator
-(:func:`generate_global_outline`) and its strict validator
-(:func:`validate_outline`), which previously lived in the legacy
-``gamas_bot/booklet_outline.py`` module. That module is now a compatibility
-shim, so importing the package never pulls in ``gamas_bot.notes``.
+The provider outline is validated as a strict, source-anchored intermediate
+response and immediately materialized as the one plan used by generation,
+coverage, synthesis, verification, and reporting. No parallel OutlinePlan or
+serialized outline metadata is retained.
 """
 
 from __future__ import annotations
 
 import json
 import logging
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Mapping, Sequence
+import re
+from typing import TYPE_CHECKING, Any
 
-from .coverage import CoverageSummary, SourceRange, build_coverage
-from .telemetry import record_call
-from ..document_model import ContentPlan, NormalizedDocument
+from .telemetry import record_call, record_lineage_event
+from ..document_model import ContentPlan, NormalizedDocument, SourceRange
 
 if TYPE_CHECKING:
     import aiohttp
@@ -46,11 +23,10 @@ if TYPE_CHECKING:
     from ..llm import (
         LLMContextOverflowError,
         LLMOutputBudgetError,
-        booklet_input_budget,
+        build_chunk_budget,
         complete_json,
     )
-    from ..llm_quota import estimate_tokens
-    from ..semantic_segments import SemanticSource, SemanticUnit, build_semantic_topics
+    from ..semantic_segments import SemanticSource, SemanticUnit
 
 
 #: Lazily resolved LLM collaborators. Keeping them out of module scope means
@@ -62,11 +38,11 @@ _LAZY_LLM: dict[str, tuple[str, str]] = {
     "LLMContextOverflowError": ("gamas_bot.llm", "LLMContextOverflowError"),
     "LLMOutputBudgetError": ("gamas_bot.llm", "LLMOutputBudgetError"),
     "booklet_input_budget": ("gamas_bot.llm", "booklet_input_budget"),
+    "build_chunk_budget": ("gamas_bot.llm", "build_chunk_budget"),
     "complete_json": ("gamas_bot.llm", "complete_json"),
     "estimate_tokens": ("gamas_bot.llm_quota", "estimate_tokens"),
     "SemanticSource": ("gamas_bot.semantic_segments", "SemanticSource"),
     "SemanticUnit": ("gamas_bot.semantic_segments", "SemanticUnit"),
-    "build_semantic_topics": ("gamas_bot.semantic_segments", "build_semantic_topics"),
 }
 
 
@@ -95,229 +71,6 @@ def _resolve_llm() -> None:
     for name, (module, attribute) in _LAZY_LLM.items():
         if name not in globals():
             globals()[name] = getattr(import_module(module), attribute)
-
-__all__ = [
-    "OutlinePlan",
-    "OutlineEntry",
-    "CoverageMap",
-    "build_outline_plan",
-    "build_coverage_map",
-    "plan_from_metadata",
-]
-
-
-@dataclass(frozen=True, slots=True)
-class OutlineEntry:
-    """One planned section of the Global Outline.
-
-    Attributes:
-        section_id: stable identifier of the planned section.
-        title: section title.
-        topic: the topic the section must cover (the outline description).
-        source_start: inclusive start offset in the canonical source.
-        source_end: exclusive end offset in the canonical source.
-        key_concepts: concepts the section must explain.
-        dependencies: ids of sections whose content this section builds on.
-        expected_content: the content the section is expected to contain.
-        required_dimensions: pedagogical dimensions required by the source.
-        important_numbers: numeric facts that must survive into the section.
-        chapter_id: the chapter this section belongs to.
-    """
-
-    section_id: str
-    title: str
-    topic: str
-    source_start: int
-    source_end: int
-    key_concepts: tuple[str, ...] = ()
-    dependencies: tuple[str, ...] = ()
-    expected_content: str = ""
-    required_dimensions: tuple[str, ...] = ()
-    important_numbers: tuple[str, ...] = ()
-    chapter_id: str = ""
-
-    @property
-    def source_range(self) -> SourceRange:
-        return SourceRange(self.source_start, self.source_end)
-
-    @property
-    def length(self) -> int:
-        return self.source_end - self.source_start
-
-
-@dataclass(frozen=True, slots=True)
-class OutlinePlan:
-    """The validated Global Outline, flattened into ordered sections."""
-
-    title: str
-    entries: tuple[OutlineEntry, ...]
-    #: Source-unit ranges the outline was built from (``u<start>-<end>`` ids).
-    unit_ranges: tuple[SourceRange, ...] = ()
-
-    def __len__(self) -> int:
-        return len(self.entries)
-
-    def __iter__(self):
-        return iter(self.entries)
-
-
-@dataclass(slots=True)
-class CoverageMap:
-    """The explicit planned-section -> canonical-source coverage map.
-
-    ``ranges`` is the union of every planned section's source interval. The
-    coverage invariant (``union == [0, N]``) is enforced by
-    :meth:`assert_complete`.
-    """
-
-    source_length: int
-    entries: tuple[OutlineEntry, ...] = ()
-    ranges: tuple[SourceRange, ...] = ()
-    summary: CoverageSummary | None = None
-
-    @property
-    def complete(self) -> bool:
-        return bool(self.summary.complete) if self.summary is not None else False
-
-    @property
-    def missing_length(self) -> int:
-        return self.summary.missing_length if self.summary is not None else self.source_length
-
-    def assert_complete(self, *, label: str = "canonical source") -> None:
-        """Raise :class:`~gamas_bot.booklet.coverage.SourceCoverageError` on a gap."""
-        if self.summary is None:
-            raise AssertionError("coverage map was not computed")
-        self.summary.assert_complete(label=label)
-
-
-def _unit_ranges_from_metadata(
-    metadata: Mapping[str, Any] | None,
-) -> tuple[SourceRange, ...]:
-    """Extract the ordered source-unit ranges recorded next to the outline."""
-    if not metadata:
-        return ()
-    artifact = metadata.get("global_outline")
-    if not artifact:
-        return ()
-    try:
-        import json
-
-        payload = json.loads(artifact)
-    except (TypeError, ValueError):
-        return ()
-    ranges: list[SourceRange] = []
-    for unit in payload.get("units", ()):
-        try:
-            start = int(unit["start"])
-            end = int(unit["end"])
-        except (KeyError, TypeError, ValueError):
-            continue
-        ranges.append(SourceRange(start, end))
-    return tuple(ranges)
-
-
-def _as_strings(value: Any) -> tuple[str, ...]:
-    if isinstance(value, (list, tuple)):
-        return tuple(str(item) for item in value if isinstance(item, str))
-    return ()
-
-
-def build_outline_plan(
-    outline: Mapping[str, Any],
-    unit_ranges: Sequence[SourceRange],
-) -> OutlinePlan:
-    """Flatten a validated Global Outline into an ordered :class:`OutlinePlan`.
-
-    ``unit_ranges`` maps the outline's ``source_unit_ids`` (of the form
-    ``u<start>-<end>``) to their canonical source intervals. Each planned
-    section inherits the union of the intervals it references.
-    """
-    by_id: dict[str, SourceRange] = {}
-    for rng in unit_ranges:
-        by_id[f"u{rng.start}-{rng.end}"] = rng
-
-    entries: list[OutlineEntry] = []
-    for chapter in outline.get("chapters", ()):
-        chapter_id = str(chapter.get("id", ""))
-        for topic in chapter.get("topics", ()):
-            refs = _as_strings(topic.get("source_unit_ids"))
-            ranges = [by_id[ref] for ref in refs if ref in by_id]
-            if not ranges:
-                # A reference without a known interval would silently lose
-                # source coverage; skip the entry rather than invent a range.
-                continue
-            start = min(r.start for r in ranges)
-            end = max(r.end for r in ranges)
-            entries.append(
-                OutlineEntry(
-                    section_id=str(topic.get("id", "")),
-                    title=str(topic.get("title", "")),
-                    topic=str(topic.get("description", "")),
-                    source_start=start,
-                    source_end=end,
-                    key_concepts=_as_strings(topic.get("key_terms")),
-                    dependencies=_as_strings(topic.get("dependencies")),
-                    expected_content=str(topic.get("description", "")),
-                    required_dimensions=_as_strings(topic.get("required_dimensions")),
-                    important_numbers=_as_strings(topic.get("important_numbers")),
-                    chapter_id=chapter_id,
-                )
-            )
-    return OutlinePlan(
-        title=str(outline.get("title", "")),
-        entries=tuple(entries),
-        unit_ranges=tuple(unit_ranges),
-    )
-
-
-def build_coverage_map(
-    plan: OutlinePlan,
-    source_length: int,
-    *,
-    label: str = "canonical source",
-) -> CoverageMap:
-    """Build the explicit Coverage Map of a Global Outline.
-
-    The map is computed from the *planned* source intervals, so it proves the
-    outline organizes the entire canonical source before any section is
-    written.
-    """
-    ranges = tuple(entry.source_range for entry in plan.entries)
-    summary = build_coverage(ranges, source_length, label=label)
-    return CoverageMap(
-        source_length=source_length,
-        entries=plan.entries,
-        ranges=ranges,
-        summary=summary,
-    )
-
-
-def plan_from_metadata(
-    metadata: Mapping[str, Any] | None,
-    source_length: int,
-    *,
-    label: str = "canonical source",
-) -> CoverageMap | None:
-    """Build a :class:`CoverageMap` from a plan's ``global_outline`` metadata.
-
-    Returns ``None`` when no outline was recorded (the deterministic planner
-    path), so callers can distinguish "no outline" from "outline with a gap".
-    """
-    if not metadata or not metadata.get("global_outline"):
-        return None
-    import json
-
-    try:
-        payload = json.loads(metadata["global_outline"])
-    except (TypeError, ValueError):
-        return None
-    outline = payload.get("outline")
-    if not isinstance(outline, dict):
-        return None
-    unit_ranges = _unit_ranges_from_metadata(metadata)
-    plan = build_outline_plan(outline, unit_ranges)
-    return build_coverage_map(plan, source_length, label=label)
-
 
 logger = logging.getLogger("gamas_bot.booklet_outline")
 
@@ -367,16 +120,37 @@ _OUTLINE_SYSTEM = (
 )
 
 
-@dataclass(frozen=True, slots=True)
-class OutlineResult:
-    """Validated outline and ordered source intervals used to construct it."""
-
-    outline: dict[str, Any]
-    units: tuple[SemanticUnit, ...]
-
-
 def _unit_id(unit: SemanticUnit) -> str:
     return f"u{unit.source_range.start_offset}-{unit.source_range.end_offset}"
+
+
+def _outline_source_units(document: NormalizedDocument) -> tuple[SemanticUnit, ...]:
+    """Create exact transport units from normalized source, without a seed plan."""
+    from ..semantic_segments import SemanticUnit
+
+    units: list[SemanticUnit] = []
+    for index, block in enumerate(document.source_blocks, 1):
+        source_unit = document.unit(block.id)
+        title = (source_unit.heading.strip() if source_unit is not None else "")
+        title = title or (source_unit.locator.strip() if source_unit is not None else "")
+        units.append(SemanticUnit(
+            topic_id=block.id, title=title or f"Source unit {index}", parent_id=None,
+            source_range=SourceRange(block.start_offset, block.end_offset, (block.id,)),
+        ))
+    # The presentation adapter's introductory wrapper is structural rather
+    # than a lesson. Keep it in the first slide's exact source range.
+    if document.source_type == "pptx" and len(units) > 1:
+        first, second = units[:2]
+        prefix = document.text[:first.source_range.end_offset].strip()
+        second_unit = document.unit(second.source_range.block_ids[0])
+        if (prefix in {"## متن اسلایدها", "## متن اسلایدها و گفتار ارائه به تفکیک اسلاید"}
+                and second_unit is not None and second_unit.slide_number is not None):
+            units[:2] = [SemanticUnit(
+                topic_id=second.topic_id, title=second.title, parent_id=None,
+                source_range=SourceRange(0, second.source_range.end_offset,
+                                         first.source_range.block_ids + second.source_range.block_ids),
+            )]
+    return tuple(units)
 
 
 def _strings(value: object, name: str) -> list[str]:
@@ -431,8 +205,9 @@ def validate_outline(payload: object, expected_ids: tuple[str, ...]) -> dict[str
 
 
 async def generate_global_outline(
-    document: NormalizedDocument, plan: ContentPlan, settings: Settings, session: aiohttp.ClientSession,
-) -> OutlineResult:
+    document: NormalizedDocument, settings: Settings, session: aiohttp.ClientSession,
+    *, lineage_events: list[dict[str, Any]] | None = None,
+) -> ContentPlan:
     """Generate validated local outlines then a global merge if needed.
 
     Each source character is included in precisely one local input. Provider
@@ -440,40 +215,84 @@ async def generate_global_outline(
     that cannot fit fails explicitly; it is never shortened or silently accepted.
     """
     _resolve_llm()
-    plan.validate(document)
     source = SemanticSource(document)
     schema = _OUTLINE_SCHEMA if settings.note_structured_output else None
-    budget = booklet_input_budget(settings, system=_OUTLINE_SYSTEM, user_metadata="", schema=schema, task="BOOKLET_PLAN")
-    if budget <= 0:
+    budget = build_chunk_budget(
+        settings, system=_OUTLINE_SYSTEM, user_metadata="", schema=schema, task="BOOKLET_PLAN",
+        char_ceiling=0, pack_target=0,
+    )
+    if budget.input_tokens <= 0:
         raise ValueError("provider budget leaves no room for outline source")
+    logger.info("booklet chunk budget %s", budget.diagnostics())
     ratio = settings.llm_token_estimation_chars_per_token
 
     def encode(value: object) -> str:
         return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
     def fits(user: str) -> bool:
-        return estimate_tokens(user, chars_per_token=ratio) <= budget
+        return budget.fits_user_message(user)
 
     def entries(units: tuple[SemanticUnit, ...]) -> list[dict[str, object]]:
         return [{"id": _unit_id(unit), "block_ids": list(unit.source_range.block_ids),
                  "source": source.body(unit)} for unit in units]
 
+    def source_refs(ids: tuple[str, ...]) -> tuple[str, ...]:
+        refs: list[str] = []
+        for unit_id in ids:
+            match = re.fullmatch(r"u(\d+)-(\d+)", unit_id)
+            if match is None:
+                continue
+            start, end = map(int, match.groups())
+            refs.extend(source.span(start, end).block_ids)
+        return tuple(dict.fromkeys(refs))
+
     async def request(user: str, ids: tuple[str, ...]) -> dict[str, Any]:
         if not fits(user):
             raise LLMContextOverflowError("outline input exceeds estimated provider budget")
+        request_id = f"outline:{len(lineage_events) + 1}" if lineage_events is not None else ""
+        references = source_refs(ids)
+        if lineage_events is not None:
+            record_lineage_event(
+                lineage_events, stage="model_request", event="outline_request", status="started",
+                request_id=request_id, source_block_ids=references,
+            )
         record_call("BOOKLET_PLAN", system=_OUTLINE_SYSTEM, user=user, chars_per_token=ratio)
         def validate(payload: dict) -> None:
             validate_outline(payload, ids)
-        payload = await complete_json(session, settings, system=_OUTLINE_SYSTEM, user=user, schema=schema,
-                                      task="BOOKLET_PLAN", strict_json=True, adaptive_capacity=True,
-                                      sampling_temperature=0, validate_payload=validate)
-        return validate_outline(payload, ids)
+        try:
+            payload = await complete_json(session, settings, system=_OUTLINE_SYSTEM, user=user, schema=schema,
+                                          task="BOOKLET_PLAN", strict_json=True, adaptive_capacity=True,
+                                          sampling_temperature=0, validate_payload=validate)
+            result = validate_outline(payload, ids)
+        except Exception as exc:
+            if lineage_events is not None:
+                record_lineage_event(
+                    lineage_events, stage="model_response", event="outline_response", status="failed",
+                    request_id=request_id, source_block_ids=references, reason=type(exc).__name__,
+                )
+            raise
+        if lineage_events is not None:
+            record_lineage_event(
+                lineage_events, stage="model_response", event="outline_response", status="validated",
+                request_id=request_id, source_block_ids=references,
+            )
+        return result
 
     async def local(units: tuple[SemanticUnit, ...], depth: int = 0) -> tuple[list[dict[str, Any]], tuple[SemanticUnit, ...]]:
         user = encode({"source_units": entries(units)})
         try:
             return [await request(user, tuple(map(_unit_id, units)))], units
-        except (LLMContextOverflowError, LLMOutputBudgetError):
+        except (LLMContextOverflowError, LLMOutputBudgetError) as exc:
+            if lineage_events is not None:
+                lineage_events_for_units = tuple(
+                    dict.fromkeys(block_id for unit in units for block_id in unit.source_range.block_ids)
+                )
+                record_lineage_event(
+                    lineage_events, stage="global_outline", event="outline_split", status="retried",
+                    unit_id=f"u{units[0].source_range.start_offset}-{units[-1].source_range.end_offset}",
+                    source_range=(units[0].source_range.start_offset, units[-1].source_range.end_offset),
+                    source_block_ids=lineage_events_for_units, reason=type(exc).__name__,
+                )
             # Bound repeated provider failures even if an endpoint always
             # reports overflow. A failed job never returns a partial outline.
             if depth >= 12:
@@ -490,7 +309,7 @@ async def generate_global_outline(
             right, right_units = await local((children[1],), depth + 1)
             return left + right, left_units + right_units
 
-    units = tuple(build_semantic_topics(document, plan))
+    units = _outline_source_units(document)
     if not units:
         raise ValueError("cannot outline empty source")
     # The semantic plan owns contiguous exact ranges, including PPTX preambles.
@@ -522,4 +341,8 @@ async def generate_global_outline(
     logger.info("booklet outline source_chars=%d units=%d local_outlines=%d chapters=%d topics=%d",
                 len(document.text), len(final_units), len(local_outlines), len(outline["chapters"]),
                 sum(len(chapter["topics"]) for chapter in outline["chapters"]))
-    return OutlineResult(outline, final_units)
+    from .planning import _content_plan_from_outline
+
+    return _content_plan_from_outline(
+        outline, final_units, document, lineage_events=lineage_events,
+    )

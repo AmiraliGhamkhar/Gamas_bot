@@ -51,6 +51,36 @@ def test_packing_retains_distinct_topics_with_the_same_title():
     assert source.body(packed[0]) == document.text
 
 
+def test_range_aware_fit_uses_metadata_budget_deterministically_and_preserves_boundaries():
+    document = NormalizedDocument.from_source_text(
+        "# Topic\n" + "First sentence. Second sentence. Third sentence. " * 8
+    )
+    source = SemanticSource(document)
+    (unit,) = build_semantic_topics(document, plan_from_document(document))
+    seen_ranges: list[tuple[int, int]] = []
+
+    def fits_unit(candidate, body: str) -> bool:
+        start, end = candidate.source_range.start_offset, candidate.source_range.end_offset
+        seen_ranges.append((start, end))
+        # Simulate range-dependent prompt metadata consuming capacity while
+        # still allowing deterministic semantic splitting.
+        metadata_chars = len(candidate.title) + (end - start) // 20
+        return len(body) + metadata_chars <= 80
+
+    first = source.fit(
+        [unit], lambda body: len(body) <= 80, fits_unit=fits_unit, max_probe_chars=80,
+    )
+    second = source.fit(
+        [unit], lambda body: len(body) <= 80, fits_unit=fits_unit, max_probe_chars=80,
+    )
+    assert [(part.source_range.start_offset, part.source_range.end_offset) for part in first] == [
+        (part.source_range.start_offset, part.source_range.end_offset) for part in second
+    ]
+    assert all(len(source.body(part)) + len(part.title) + len(source.body(part)) // 20 <= 80 for part in first)
+    assert _covered(document, [part.source_range for part in first]) == document.text
+    assert seen_ranges
+
+
 def test_only_oversized_topic_subdivides_preferring_blocks_and_excluding_overlap():
     document = NormalizedDocument.from_source_text(
         "# Short\nKeep whole.\n# Large\n" + "First subtopic. " * 8 + "\n\n"

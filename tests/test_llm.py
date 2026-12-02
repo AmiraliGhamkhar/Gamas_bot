@@ -237,9 +237,6 @@ class RequestBuildingTests(unittest.TestCase):
     def test_gemini_35_default_uses_the_configured_native_thinking_level(self):
         settings = make_settings(
             note_providers=("gemini",),
-            note_provider="",
-            note_api_key="",
-            note_api_base_url="",
             gemini_api_key="g-key",
         )
         route = note_routes(settings)[0]
@@ -255,9 +252,6 @@ class RequestBuildingTests(unittest.TestCase):
     def test_gemini_35_clamps_max_output_tokens_to_documented_limit(self):
         settings = make_settings(
             note_providers=("gemini",),
-            note_provider="",
-            note_api_key="",
-            note_api_base_url="",
             gemini_api_key="g-key",
             note_max_output_tokens=100_000,
         )
@@ -267,9 +261,6 @@ class RequestBuildingTests(unittest.TestCase):
     def test_gemini_route_never_carries_reasoning_effort(self):
         settings = make_settings(
             note_providers=("gemini",),
-            note_provider="",
-            note_api_key="",
-            note_api_base_url="",
             gemini_api_key="g-key",
             note_reasoning_effort="low",
         )
@@ -280,7 +271,7 @@ class RequestBuildingTests(unittest.TestCase):
 
     def test_reasoning_effort_not_invented_for_gemini_style(self):
         settings = make_settings(
-            note_provider="gemini", note_api_key="g-key", note_api_base_url="",
+            note_providers=("gemini",), gemini_api_key="g-key",
             note_reasoning_effort="low",
         )
         _url, _headers, payload = _build_request(settings, "S", "U")
@@ -297,7 +288,7 @@ class RequestBuildingTests(unittest.TestCase):
 
     def test_gemini_native_json_and_key_header(self):
         settings = make_settings(
-            note_provider="gemini", note_api_key="g-key", note_api_base_url="",
+            note_providers=("gemini",), gemini_api_key="g-key",
             gemini_model=DEFAULT_GEMINI_MODEL,
         )
         url, headers, payload = _build_request(settings, "SYS", "USER")
@@ -316,8 +307,8 @@ class RequestBuildingTests(unittest.TestCase):
 
     def test_gemini_models_prefix_not_doubled(self):
         settings = make_settings(
-            note_provider="gemini", note_api_key="k",
-            note_model=f"models/{DEFAULT_GEMINI_MODEL}",
+            note_providers=("gemini",), gemini_api_key="k",
+            gemini_model=f"models/{DEFAULT_GEMINI_MODEL}",
         )
         url, _headers, _payload = _build_request(settings, "S", "U")
         self.assertNotIn("models/models", url)
@@ -332,7 +323,7 @@ class RequestBuildingTests(unittest.TestCase):
         self.assertEqual(set(llm.DIALECTS), {"openai", "gemini"})
 
     def test_missing_key_is_auth_error(self):
-        settings = make_settings(note_provider="gemini", note_api_key="")
+        settings = make_settings(note_providers=("gemini",))
         with self.assertRaises(LLMAuthError):
             _build_request(settings, "S", "U")
 
@@ -451,9 +442,6 @@ def routed_settings(**overrides):
     """
     base = {
         "note_providers": ("avalai", "openrouter"),
-        "note_provider": "",
-        "note_api_key": "",
-        "note_api_base_url": "",
         "avalai_api_key": "avalai-key",
         "openrouter_api_key": "or-key",
     }
@@ -602,16 +590,16 @@ class CompleteTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any("\n" in line for line in logs.output), logs.output)
         self.assertTrue(any("model=evil" in line for line in logs.output), logs.output)
 
-    async def test_network_error_is_retried(self):
+    async def test_ambiguous_network_error_stops_without_retry_or_fallback(self):
         session = FakeSession([
             aiohttp.ClientConnectionError("connection reset"),
-            FakeResponse(200, {"choices": [{"message": {"content": "recovered"}}]}),
+            FakeResponse(200, {"choices": [{"message": {"content": "must-not-be-used"}}]}),
         ])
         settings = make_settings(avalai_api_key="avalai-test-key")
-        with mock.patch("asyncio.sleep", new=lambda *_a, **_k: _noop()):
-            result = await complete(session, settings, system="S", user="U")
-        self.assertEqual(result, "recovered")
-        self.assertEqual(len(session.calls), 2)
+        with self.assertRaises(LLMTransientError) as caught:
+            await complete(session, settings, system="S", user="U")
+        self.assertTrue(caught.exception.may_have_completed)
+        self.assertEqual(len(session.calls), 1)
 
     async def test_renames_rejected_max_tokens_to_max_completion_tokens(self):
         rejected = FakeResponse(400, {"error": {
@@ -644,9 +632,6 @@ class CompleteTests(unittest.IsolatedAsyncioTestCase):
     async def test_gemini_rejected_generation_options_are_removed_in_sequence(self):
         settings = make_settings(
             note_providers=("gemini",),
-            note_provider="gemini",
-            note_api_key="",
-            note_api_base_url="",
             gemini_api_key="gemini-key",
             gemini_model=DEFAULT_GEMINI_MODEL,
         )
@@ -673,9 +658,6 @@ class CompleteTests(unittest.IsolatedAsyncioTestCase):
         """A gateway that rejects ``thinkingConfig`` costs exactly one retry."""
         settings = make_settings(
             note_providers=("gemini",),
-            note_provider="",
-            note_api_key="",
-            note_api_base_url="",
             gemini_api_key="gemini-key",
             gemini_model=DEFAULT_GEMINI_MODEL,
         )
@@ -727,26 +709,26 @@ class CompleteTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(LLMResponseError):
             await complete(session, make_settings(avalai_api_key="avalai-test-key"), system="S", user="U")
 
-    async def test_transient_retry_then_success(self):
+    async def test_ambiguous_server_failure_is_not_retried(self):
         session = FakeSession([
             FakeResponse(503, {}),
-            FakeResponse(200, {"choices": [{"message": {"content": "ok"}}]}),
+            FakeResponse(200, {"choices": [{"message": {"content": "must-not-be-used"}}]}),
         ])
         settings = make_settings(avalai_api_key="avalai-test-key")
-        with mock.patch("gamas_bot.llm.MAX_TRANSIENT_RETRIES", 2), \
-             mock.patch("asyncio.sleep", new=lambda *_a, **_k: _noop()):
-            result = await complete(session, settings, system="S", user="U")
-        self.assertEqual(result, "ok")
+        with self.assertRaises(LLMTransientError) as caught:
+            await complete(session, settings, system="S", user="U")
+        self.assertTrue(caught.exception.may_have_completed)
+        self.assertEqual(len(session.calls), 1)
 
-    async def test_http_408_is_retried(self):
+    async def test_http_408_is_not_retried_or_failed_over(self):
         session = FakeSession([
             FakeResponse(408, {}),
-            FakeResponse(200, {"choices": [{"message": {"content": "ok"}}]}),
+            FakeResponse(200, {"choices": [{"message": {"content": "must-not-be-used"}}]}),
         ])
-        with mock.patch("asyncio.sleep", new=lambda *_a, **_k: _noop()):
-            result = await complete(session, make_settings(avalai_api_key="avalai-test-key"), system="S", user="U")
-        self.assertEqual(result, "ok")
-        self.assertEqual(len(session.calls), 2)
+        with self.assertRaises(LLMTransientError) as caught:
+            await complete(session, make_settings(avalai_api_key="avalai-test-key"), system="S", user="U")
+        self.assertTrue(caught.exception.may_have_completed)
+        self.assertEqual(len(session.calls), 1)
 
     async def test_retry_after_zero_is_respected(self):
         delays = []
@@ -801,7 +783,7 @@ class CompleteJsonTests(unittest.IsolatedAsyncioTestCase):
     async def test_json_can_refuse_to_wait_for_provider_capacity(self):
         from gamas_bot import llm
         settings = make_settings(
-            avalai_api_key="avalai-test-key", note_hedge_after=0
+            avalai_api_key="avalai-test-key",
         )
         pool = mock.Mock()
         pool.acquire_any = mock.AsyncMock(return_value=None)
@@ -1119,15 +1101,14 @@ class NoteFailoverTests(unittest.IsolatedAsyncioTestCase):
         # One attempt per provider: nothing is re-sent unchanged.
         self.assertEqual(len(session.calls), 2)
 
-    async def test_a_transient_failure_is_retried_on_the_same_provider(self):
-        session = FakeSession([FakeResponse(503, {}), chat_answer("recovered")])
-        with mock.patch("asyncio.sleep", new=lambda *_a, **_k: _noop()):
-            result = await complete(session, routed_settings(), system="S", user="U")
-        self.assertEqual(result, "recovered")
-        self.assertEqual(
-            [call["url"] for call in session.calls],
-            ["https://api.avalai.ir/v1/chat/completions"] * 2,
-        )
+    async def test_ambiguous_server_failure_stops_before_any_fallback(self):
+        session = FakeSession([FakeResponse(503, {}), chat_answer("must-not-be-used")])
+        with self.assertRaises(LLMTransientError) as caught:
+            await complete(session, routed_settings(), system="S", user="U")
+        self.assertTrue(caught.exception.may_have_completed)
+        self.assertEqual([call["url"] for call in session.calls], [
+            "https://api.avalai.ir/v1/chat/completions",
+        ])
 
     async def test_a_permanent_rejection_is_not_retried_on_the_same_route(self):
         """A 400 is permanent for that provider; the next route gets one chance."""
@@ -1144,50 +1125,36 @@ class NoteFailoverTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
-    async def test_a_timeout_moves_on_instead_of_repeating_the_same_request(self):
-        """A provider that missed the deadline is left behind, not asked again.
+    async def test_timeout_stops_before_fallback_to_avoid_duplicate_generation(self):
+        session = FakeSession([asyncio.TimeoutError(), chat_answer("must-not-be-used")])
+        with self.assertRaises(LLMTransientError) as caught:
+            await complete(session, routed_settings(), system="S", user="U")
+        self.assertTrue(caught.exception.may_have_completed)
+        self.assertEqual([call["url"] for call in session.calls], [
+            "https://api.avalai.ir/v1/chat/completions",
+        ])
 
-        Re-sending the identical request only waits for the same deadline a
-        second time, while the next provider in the chain may answer in
-        seconds — so a timeout must not consume the whole retry budget.
-        """
-        session = FakeSession([asyncio.TimeoutError(), chat_answer("second-answer")])
-        with mock.patch("asyncio.sleep", new=lambda *_a, **_k: _noop()):
-            result = await complete(session, routed_settings(), system="S", user="U")
-        self.assertEqual(result, "second-answer")
-        self.assertEqual(
-            [call["url"] for call in session.calls],
-            [
-                "https://api.avalai.ir/v1/chat/completions",
-                "https://openrouter.ai/api/v1/chat/completions",
-            ],
-        )
+    async def test_the_last_provider_does_not_repeat_an_ambiguous_timeout(self):
+        session = FakeSession([asyncio.TimeoutError(), chat_answer("must-not-be-used")])
+        settings = routed_settings(note_providers=("avalai",))
+        with self.assertRaises(LLMTransientError) as caught:
+            await complete(session, settings, system="S", user="U")
+        self.assertTrue(caught.exception.may_have_completed)
+        self.assertEqual(len(session.calls), 1)
 
-    async def test_the_last_provider_still_retries_a_timeout(self):
-        """With no successor left, the bounded retry budget still applies."""
-        session = FakeSession([asyncio.TimeoutError(), chat_answer("late-answer")])
-        with mock.patch("asyncio.sleep", new=lambda *_a, **_k: _noop()):
-            result = await complete(
-                session, routed_settings(note_providers=("avalai",)), system="S", user="U",
-            )
-        self.assertEqual(result, "late-answer")
-        self.assertEqual(len(session.calls), 2)
-
-    async def test_a_timeout_reports_the_deadline_and_the_knobs(self):
-        # Inspect the bounded provider attempt; dispatch intentionally exposes
-        # only provider names/error classes in the final joined failure.
-        session = FakeSession([asyncio.TimeoutError()] * 2)
+    async def test_a_timeout_reports_deadline_and_explains_no_automatic_fallback(self):
+        session = FakeSession([asyncio.TimeoutError(), asyncio.TimeoutError()])
         settings = routed_settings(note_providers=("avalai",), note_request_timeout=120.0)
-        with mock.patch("asyncio.sleep", new=lambda *_a, **_k: _noop()):
-            with self.assertRaises(LLMTransientError) as caught:
-                await llm._complete_on_route(note_routes(settings)[0], session, settings, system="S", user="U")
+        with self.assertRaises(LLMTransientError) as caught:
+            await llm._complete_on_route(note_routes(settings)[0], session, settings, system="S", user="U")
         message = str(caught.exception)
         self.assertIn("120", message)
         self.assertIn("NOTE_REQUEST_TIMEOUT_SECONDS", message)
         self.assertIn("NOTE_MAX_OUTPUT_TOKENS", message)
         self.assertNotIn("avalai-key", message)
-        self.assertEqual(len(session.calls), 2)
-        self.assertTrue(all(call["timeout"].total == 120.0 for call in session.calls))
+        self.assertTrue(caught.exception.may_have_completed)
+        self.assertEqual(len(session.calls), 1)
+        self.assertEqual(session.calls[0]["timeout"].total, 120.0)
 
     async def test_the_configured_deadline_is_used_for_the_request(self):
         session = FakeSession([chat_answer("answer")])
@@ -1203,15 +1170,13 @@ class NoteFailoverTests(unittest.IsolatedAsyncioTestCase):
             session.calls[0]["timeout"].total, llm.LLM_REQUEST_TIMEOUT_SECONDS
         )
 
-    async def test_a_timeout_in_json_mode_also_moves_on(self):
+    async def test_timeout_in_json_mode_does_not_start_duplicate_fallback(self):
         session = FakeSession([asyncio.TimeoutError(), chat_answer('{"ok": true}')])
-        payload = await complete_json(
-            session, routed_settings(), system="S", user="U",
-        )
-        self.assertEqual(payload, {"ok": True})
+        with self.assertRaises(LLMTransientError) as caught:
+            await complete_json(session, routed_settings(), system="S", user="U")
+        self.assertTrue(caught.exception.may_have_completed)
         self.assertEqual([call["url"] for call in session.calls], [
             "https://api.avalai.ir/v1/chat/completions",
-            "https://openrouter.ai/api/v1/chat/completions",
         ])
 
     async def test_json_mode_is_sent_where_it_is_documented(self):
@@ -1247,9 +1212,6 @@ class NoteFailoverTests(unittest.IsolatedAsyncioTestCase):
     async def test_nothing_configured_calls_no_provider(self):
         settings = make_settings(
             note_providers=("avalai", "openrouter"),
-            note_provider="",
-            note_api_key="",
-            note_api_base_url="",
         )
         session = FakeSession([])
         with self.assertRaises(LLMAuthError):
@@ -1263,9 +1225,6 @@ class OpenRouterAndGeminiHardeningTests(unittest.IsolatedAsyncioTestCase):
     def test_get_request_building_across_providers(self):
         settings = make_settings(
             note_providers=("avalai", "openrouter", "gemini"),
-            note_provider="",
-            note_api_key="",
-            note_api_base_url="",
             avalai_api_key="Bearer sk-avalai-123",
             openrouter_api_key="sk-or-v1-456",
             gemini_api_key="AIzaSyGem789",
@@ -1353,12 +1312,12 @@ class OpenRouterAndGeminiHardeningTests(unittest.IsolatedAsyncioTestCase):
                     },
                 }
             }),
-            chat_answer("recovered-from-200-error"),
+            chat_answer("must-not-be-used"),
         ])
-        with mock.patch("asyncio.sleep", new=lambda *_a, **_k: _noop()):
-            result = await complete(session, routed_settings(), system="S", user="U")
-        self.assertEqual(result, "recovered-from-200-error")
-        self.assertEqual(len(session.calls), 2)
+        with self.assertRaises(LLMTransientError) as caught:
+            await complete(session, routed_settings(), system="S", user="U")
+        self.assertTrue(caught.exception.may_have_completed)
+        self.assertEqual(len(session.calls), 1)
 
     async def test_openrouter_http_200_context_overflow_in_body_raises_overflow(self):
         session = FakeSession([
@@ -1392,9 +1351,10 @@ class OpenRouterAndGeminiHardeningTests(unittest.IsolatedAsyncioTestCase):
             }),
             chat_answer('{"ok": true}'),
         ])
-        with mock.patch("asyncio.sleep", new=lambda *_a, **_k: _noop()):
-            result = await complete_json(session, routed_settings(), system="S", user="U")
-        self.assertEqual(result, {"ok": True})
+        with self.assertRaises(LLMTransientError) as caught:
+            await complete_json(session, routed_settings(), system="S", user="U")
+        self.assertTrue(caught.exception.may_have_completed)
+        self.assertEqual(len(session.calls), 1)
 
     async def test_openrouter_402_in_flight_budget_is_transient_unlike_credit_depletion(self):
         in_flight_402 = FakeResponse(
@@ -1535,9 +1495,6 @@ class OpenRouterAndGeminiHardeningTests(unittest.IsolatedAsyncioTestCase):
     async def test_optional_response_format_is_downgraded_when_rejected_by_model(self):
         settings = make_settings(
             note_providers=("openrouter",),
-            note_provider="",
-            note_api_key="",
-            note_api_base_url="",
             openrouter_api_key="or-key",
             note_json_mode=True,
         )
@@ -1562,9 +1519,6 @@ class OpenRouterAndGeminiHardeningTests(unittest.IsolatedAsyncioTestCase):
 
         settings = make_settings(
             note_providers=("avalai", "openrouter", "gemini"),
-            note_provider="",
-            note_api_key="",
-            note_api_base_url="",
             avalai_api_key="avalai-secret",
             openrouter_api_key="or-secret",
             gemini_api_key="gem-secret",

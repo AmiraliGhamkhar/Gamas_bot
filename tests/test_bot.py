@@ -59,7 +59,7 @@ class BotPipelineTestCase(unittest.IsolatedAsyncioTestCase):
             # Raw-only by default: no note API, so no test ever reaches the
             # network. Subclasses that exercise note generation script a
             # session instead of pointing at a real endpoint.
-            **{"note_api_key": "", "note_api_base_url": "", **self.settings_overrides()},
+            **self.settings_overrides(),
         )
         self.settings.temp_dir.mkdir(parents=True, exist_ok=True)
         self.db = Database(self.settings.db_path)
@@ -1357,7 +1357,6 @@ class UnlimitedCommandTests(unittest.IsolatedAsyncioTestCase):
         self.settings = make_settings(
             db_path=root / "bot.db",
             temp_dir=root / "tmp",
-            note_api_key="",
         )
         self.db = Database(self.settings.db_path)
         await self.db.connect()
@@ -1521,8 +1520,6 @@ class PanelSeparationTests(unittest.IsolatedAsyncioTestCase):
         self.settings = make_settings(
             db_path=root / "bot.db",
             temp_dir=root / "tmp",
-            note_api_key="",
-            note_api_base_url="",
             note_providers=(),
         )
         self.db = Database(self.settings.db_path)
@@ -1659,8 +1656,6 @@ class PanelSeparationTests(unittest.IsolatedAsyncioTestCase):
     async def test_main_panel_is_clear_when_word_generation_is_not_configured(self):
         self.bot.settings = replace(
             self.settings,
-            note_api_key="",
-            note_api_base_url="",
             note_providers=(),
         )
         self.assertFalse(self.bot.settings.note_configured)
@@ -1957,7 +1952,6 @@ class PaymentGuardTests(unittest.IsolatedAsyncioTestCase):
         self.settings = make_settings(
             db_path=root / "bot.db",
             temp_dir=root / "tmp",
-            note_api_key="",
         )
         self.db = Database(self.settings.db_path)
         await self.db.connect()
@@ -2347,8 +2341,6 @@ class OneTapFlowTests(unittest.IsolatedAsyncioTestCase):
 
         self.bot.settings = replace(
             self.settings,
-            note_api_key="",
-            note_api_base_url="",
             note_providers=(),
         )
         user_id = 502

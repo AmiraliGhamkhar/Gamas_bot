@@ -133,9 +133,6 @@ class ApprovedRoutingEntryPointTests(unittest.IsolatedAsyncioTestCase):
         values = {
             "db_path": self.root / f"route-{self.case_index}.sqlite3",
             "note_providers": ("openrouter", "gemini", "nara", "avalai", "deepseek"),
-            "note_provider": "anthropic",
-            "note_api_key": "obsolete-slot-key",
-            "note_api_base_url": "https://obsolete.example.test/v1",
             "avalai_api_key": "av-test", "gemini_api_key": "g-test", "openrouter_api_key": "or-test",
         }
         values.update(overrides)
@@ -207,7 +204,7 @@ class ApprovedRoutingEntryPointTests(unittest.IsolatedAsyncioTestCase):
     async def test_removed_programmatic_slots_cannot_build_or_send_requests(self):
         for slug in ("nara", "deepseek", "groq", "cerebras", "anthropic", "openai_compatible"):
             settings = self.settings(
-                note_provider=slug, note_providers=(slug,),
+                note_providers=(slug,),
                 avalai_api_key="", gemini_api_key="", openrouter_api_key="",
             )
             for entry in ("complete", "complete_json"):

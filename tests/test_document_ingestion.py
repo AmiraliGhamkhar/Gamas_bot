@@ -137,8 +137,6 @@ class DocumentIngestionTests(unittest.IsolatedAsyncioTestCase):
         _, documents = await self.ingest("notes.pdf", make_pdf_bytes(), mime="application/pdf")
         self.bot.settings = replace(
             self.bot.settings,
-            note_api_key="",
-            note_api_base_url="",
             note_providers=(),
         )
         card = self.press(f"doc:show:{documents[0]['id']}".encode())
@@ -153,8 +151,6 @@ class DocumentIngestionTests(unittest.IsolatedAsyncioTestCase):
     async def test_empty_document_state_does_not_promise_learning_when_unavailable(self):
         self.bot.settings = replace(
             self.bot.settings,
-            note_api_key="",
-            note_api_base_url="",
             note_providers=(),
         )
         screen = self.press(b"lib:docs:0")

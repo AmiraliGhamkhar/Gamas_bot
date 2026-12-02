@@ -18,8 +18,8 @@ def test_legacy_single_slot_is_ignored_without_blocking_startup(legacy, caplog):
         settings = from_env(env_file="/nonexistent")
     assert note_routes(settings) == ()
     assert not settings.note_configured
-    assert settings.note_api_key == settings.note_api_base_url == ""
-    assert "Unsupported NOTE_PROVIDER/NOTE_BASE_URL/NOTE_API_KEY" in caplog.text
+    assert "Removed LLM settings ignored" in caplog.text
+    assert "NOTE_API_KEY" in caplog.text
     assert "obsolete-slot-secret" not in caplog.text
 
 
@@ -36,7 +36,6 @@ def test_approved_default_models_and_operational_budgets():
     assert settings.gemini_max_in_flight == 1
     assert settings.llm_primary_max_in_flight == 3
     assert settings.llm_fallback_max_in_flight == 1
-    assert settings.note_hedge_after == 0
     assert (
         settings.note_context_tokens,
         settings.note_chunk_chars,
@@ -84,7 +83,7 @@ def test_mixed_stale_dotenv_and_current_environment_preserve_approved_credential
     assert [(r.slug, r.api_key) for r in routes] == [
         ("gemini", "g-secret"), ("avalai", "env-secret"), ("openrouter", "or-secret")
     ]
-    assert "Legacy/unknown LLM provider in NOTE_PROVIDERS ignored" in caplog.text
+    assert "Unsupported LLM provider in NOTE_PROVIDERS ignored" in caplog.text
     assert all(value not in caplog.text for value in (
         "obsolete-secret", "another-obsolete-secret", "file-secret", "env-secret", "g-secret", "or-secret"
     ))

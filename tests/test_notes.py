@@ -525,6 +525,100 @@ class ContextBudgetTests(unittest.TestCase):
         )
         self.assertLess(with_digest, without)
 
+    def test_chunk_budget_accounts_for_system_schema_output_and_safety_once(self):
+        from gamas_bot.llm import build_chunk_budget
+
+        settings = make_settings(
+            note_context_tokens=30_000, note_max_output_tokens=3000,
+            note_capacity_safety_tokens=512, note_chunk_chars=0,
+        )
+        short = build_chunk_budget(
+            settings, system="system", user_metadata="", schema={"type": "object"},
+            task="BOOKLET_GENERATION", char_ceiling=0, pack_target=0,
+        )
+        long = build_chunk_budget(
+            settings, system="system " + "instruction " * 2000, user_metadata="",
+            schema={"type": "object", "properties": {str(i): {"type": "string"} for i in range(100)}},
+            task="BOOKLET_GENERATION", char_ceiling=0, pack_target=0,
+        )
+        self.assertLess(long.input_tokens, short.input_tokens)
+        self.assertEqual(short.reserved_output_tokens, settings.note_max_output_tokens)
+        self.assertEqual(short.safety_margin_tokens, settings.note_capacity_safety_tokens)
+        self.assertEqual(
+            short.input_tokens,
+            short.context_tokens - short.system_tokens - short.request_metadata_tokens
+            - short.schema_tokens - short.reserved_output_tokens - short.safety_margin_tokens,
+        )
+        self.assertEqual(short.chunk_char_ceiling, short.provider_char_ceiling)
+        self.assertEqual(short.pack_target_chars, 0)
+        max_body = "x" * short.provider_char_ceiling
+        self.assertTrue(short.fits_user_message(max_body))
+        self.assertFalse(short.fits_user_message(max_body + "x"))
+        self.assertNotIn("instruction", str(long.diagnostics()))
+
+    def test_small_window_and_large_output_reservation_leave_no_input(self):
+        from gamas_bot.llm import build_chunk_budget
+
+        settings = make_settings(
+            note_context_tokens=5000, note_max_output_tokens=4096,
+            note_capacity_safety_tokens=512,
+        )
+        budget = build_chunk_budget(
+            settings, system="system " * 1000, user_metadata="", schema={"large": ["x"] * 500},
+            task="BOOKLET_GENERATION",
+        )
+        self.assertLessEqual(budget.input_tokens, 0)
+        with self.assertRaises(StructuringError):
+            effective_chunk_chars(settings, system_prompt="system " * 1000)
+
+    def test_smallest_configured_failover_context_is_authoritative_even_if_unusable(self):
+        from unittest.mock import patch
+
+        from gamas_bot.llm import build_chunk_budget
+        from gamas_bot.llm_profiles import ModelCapacity
+
+        settings = make_settings(
+            avalai_api_key="avalai-test-key", gemini_api_key="gemini-test-key",
+            note_providers=("avalai", "gemini"), note_context_tokens=100_000,
+            note_max_output_tokens=16_000,
+        )
+
+        def capacity(route, current_settings):
+            context = 8_000 if route.slug == "avalai" else 64_000
+            return ModelCapacity(
+                route.slug, route.model, context, 64_000,
+                current_settings.note_capacity_safety_tokens, "test-capability",
+            )
+
+        with patch("gamas_bot.llm.model_capacity", side_effect=capacity):
+            budget = build_chunk_budget(
+                settings, system="system " * 1000, user_metadata="", schema={},
+                task="BOOKLET_GENERATION",
+            )
+        self.assertEqual(budget.provider, "avalai")
+        self.assertLessEqual(budget.input_tokens, 0)
+        self.assertGreater(dict(budget.provider_budgets)["gemini"], 0)
+
+    def test_operator_char_ceiling_and_pack_target_only_reduce_derived_budget(self):
+        from gamas_bot.llm import build_chunk_budget
+
+        settings = make_settings(
+            note_context_tokens=100_000, note_max_output_tokens=2048,
+            note_chunk_chars=90_000, note_pack_target_chars=80_000,
+        )
+        budget = build_chunk_budget(
+            settings, system="system", user_metadata="", schema={}, task="BOOKLET_GENERATION",
+        )
+        self.assertLessEqual(budget.chunk_char_ceiling, settings.note_chunk_chars)
+        self.assertEqual(budget.pack_target_chars,
+                         min(settings.note_pack_target_chars, budget.chunk_char_ceiling))
+        disabled = build_chunk_budget(
+            settings, system="system", user_metadata="", schema={}, task="BOOKLET_GENERATION",
+            char_ceiling=0, pack_target=0,
+        )
+        self.assertEqual(disabled.chunk_char_ceiling, disabled.provider_char_ceiling)
+        self.assertEqual(disabled.pack_target_chars, 0)
+
     def test_small_window_budget_never_exceeds_the_remaining_context(self):
         # The v4 system prompt is larger than v3's (schema v4, table and tip
         # rules), so the smallest window that still leaves input room grew with

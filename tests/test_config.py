@@ -22,7 +22,6 @@ from gamas_bot.config import (
     PLAN_ENV_FIELDS,
     Settings,
     check,
-    classify_note_provider,
     first_configured_stt_provider,
     format_payment_card,
     from_env,
@@ -43,8 +42,7 @@ def env(**values):
         "TELEGRAM_API_HASH": "hash",
         "ADMIN_IDS": "111, 222",
         "SPEECHMATICS_API_KEY": "sm",
-        "NOTE_PROVIDER": "avalai",
-        "NOTE_API_KEY": "k",
+        "AVALAI_API_KEY": "k",
     }
     base.update({key: value for key, value in values.items() if value is not None})
     removed = [key for key, value in values.items() if value is None]
@@ -62,7 +60,7 @@ class FromEnvTests(unittest.TestCase):
         self.assertEqual(settings.admin_ids, frozenset({111, 222}))
         self.assertTrue(settings.speechmatics_configured)
         self.assertTrue(settings.note_configured)
-        self.assertEqual(settings.note_model, "deepseek-v4.1-flash")
+        self.assertEqual(note_routes(settings)[0].model, "deepseek-v4.1-flash")
         self.assertEqual(settings.stt_openai_max_upload, 25_000_000)
         self.assertEqual(settings.max_file_size, 1024**3)
         self.assertEqual(settings.doc_max_bytes, 1024**3)
@@ -83,24 +81,25 @@ class FromEnvTests(unittest.TestCase):
             settings = from_env(env_file="/nonexistent")
         self.assertEqual(settings.stt_providers, ("deepgram", "speechmatics"))
 
-    def test_legacy_gemini_key_selects_gemini_and_its_default_model(self):
+    def test_dedicated_gemini_key_selects_gemini_and_its_default_model(self):
         with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "g-key"}, clear=True):
             settings = from_env(env_file="/nonexistent")
-        self.assertEqual(settings.note_provider, "gemini")
-        self.assertEqual(settings.note_api_key, "g-key")
-        self.assertEqual(settings.note_model, DEFAULT_GEMINI_MODEL)
+        route, = note_routes(settings)
+        self.assertEqual(route.slug, "gemini")
+        self.assertEqual(route.api_key, "g-key")
+        self.assertEqual(route.model, DEFAULT_GEMINI_MODEL)
 
-    def test_keyless_custom_base_url_is_ignored_without_lending_gemini_key(self):
+    def test_removed_generic_base_url_cannot_override_a_dedicated_route(self):
         with mock.patch.dict(
             os.environ,
-            {"GEMINI_API_KEY": "legacy-key", "NOTE_BASE_URL": "https://local.example/v1"},
+            {"GEMINI_API_KEY": "gemini-key", "NOTE_BASE_URL": "https://local.example/v1"},
             clear=True,
         ):
             settings = from_env(env_file="/nonexistent")
-        self.assertEqual(settings.note_api_key, "")
-        self.assertEqual(settings.note_api_base_url, "")
-        self.assertEqual([r.slug for r in note_routes(settings)], ["gemini"])
-        self.assertEqual(note_routes(settings)[0].api_key, "legacy-key")
+        route, = note_routes(settings)
+        self.assertEqual(route.slug, "gemini")
+        self.assertEqual(route.api_key, "gemini-key")
+        self.assertEqual(route.base_url, "https://generativelanguage.googleapis.com/v1beta")
 
     def test_default_deepgram_model_can_transcribe_persian(self):
         """Persian is a Nova-3 language; Nova-2 has no Persian pack."""
@@ -277,16 +276,18 @@ class NoteChainPolicyTests(unittest.TestCase):
         )
         self.assertEqual(settings.note_providers, ("avalai", "openrouter"))
 
-    def test_a_redeployed_note_slot_on_a_removed_host_is_ignored(self):
-        settings = self.settings(
-            NOTE_API_KEY="legacy-key",
-            NOTE_BASE_URL="https://router.bynara.id/v1",
-            AVALAI_API_KEY="av",
-        )
+    def test_removed_generic_note_slot_is_ignored_and_not_lent(self):
+        with self.assertLogs("gamas_bot.config", level="WARNING") as logs:
+            settings = self.settings(
+                NOTE_PROVIDER="avalai", NOTE_API_KEY="legacy-secret",
+                NOTE_BASE_URL="https://api.avalai.ir/v1", NOTE_MODEL="legacy-model",
+                AVALAI_API_KEY="dedicated-secret",
+            )
         self.assertEqual(self.slugs(settings), ["avalai"])
-        self.assertEqual(note_routes(settings)[0].api_key, "av")
-        self.assertEqual(settings.note_api_key, "")
-        self.assertEqual(settings.note_api_base_url, "")
+        self.assertEqual(note_routes(settings)[0].api_key, "dedicated-secret")
+        self.assertEqual(note_routes(settings)[0].model, "deepseek-v4.1-flash")
+        self.assertTrue(any("NOTE_API_KEY" in line for line in logs.output))
+        self.assertTrue(all("legacy-secret" not in line for line in logs.output))
 
     def test_bearer_prefix_and_endpoint_suffix_are_normalized(self):
         settings = self.settings(
@@ -306,22 +307,21 @@ class NoteChainPolicyTests(unittest.TestCase):
         self.assertEqual(routes[2].api_key, "sk-or-v1-test")
         self.assertEqual(routes[2].base_url, "https://openrouter.ai/api/v1")
 
-    def test_google_ai_studio_native_vs_mem_openai_compat_classification(self):
-        native = self.settings(
-            NOTE_API_KEY="g-key",
-            NOTE_BASE_URL="https://generativelanguage.googleapis.com/v1beta/models",
-        )
-        self.assertEqual(native.note_provider, "gemini")
-        self.assertEqual(native.note_api_base_url, "https://generativelanguage.googleapis.com/v1beta")
+    def test_gemini_uses_only_its_native_dedicated_route(self):
+        native = self.settings(GEMINI_API_KEY="g-key")
+        self.assertEqual(self.slugs(native), ["gemini"])
+        self.assertEqual(note_routes(native)[0].base_url,
+                         "https://generativelanguage.googleapis.com/v1beta")
 
-        # Only Google's native API is an approved note route. A stale
-        # compatibility slot is ignored, never turned into another provider.
+        # A stale generic OpenAI-compatibility base does not override Gemini's
+        # native endpoint or create a fourth route.
         unsupported = self.settings(
-            NOTE_API_KEY="g-key",
+            GEMINI_API_KEY="g-key",
             NOTE_BASE_URL="https://generativelanguage.googleapis.com/v1beta/openai",
         )
-        self.assertEqual(self.slugs(unsupported), [])
-        self.assertEqual(unsupported.note_api_key, "")
+        self.assertEqual(self.slugs(unsupported), ["gemini"])
+        self.assertEqual(note_routes(unsupported)[0].base_url,
+                         "https://generativelanguage.googleapis.com/v1beta")
 
     def test_one_credential_never_serves_two_providers(self):
         settings = self.settings(NOTE_PROVIDERS="avalai,openrouter,gemini", AVALAI_API_KEY="a")
@@ -453,11 +453,13 @@ class NoteChainPolicyTests(unittest.TestCase):
             problems,
         )
 
-    def test_an_unknown_provider_credential_never_routes(self):
-        """A stale NOTE_PROVIDER does not prevent transcript-only startup."""
-        settings = self.settings(NOTE_PROVIDER="anthropic", NOTE_API_KEY="k")
+    def test_removed_generic_slot_does_not_configure_generation(self):
+        """Legacy generic credentials cannot activate any generation route."""
+        with self.assertLogs("gamas_bot.config", level="WARNING") as logs:
+            settings = self.settings(NOTE_PROVIDER="anthropic", NOTE_API_KEY="k")
         self.assertEqual(self.slugs(settings), [])
-        self.assertEqual(settings.note_api_key, "")
+        self.assertFalse(settings.note_configured)
+        self.assertTrue(any("NOTE_PROVIDER" in line for line in logs.output))
 
 
 class GeminiConfigurationTests(unittest.TestCase):
@@ -537,12 +539,6 @@ class AvalaiRouteTests(unittest.TestCase):
         self.assertEqual([r.slug for r in note_routes(settings)], ["avalai"])
         self.assertEqual(note_routes(settings)[0].api_key, "av")
 
-    def test_a_legacy_slot_pointing_at_avalai_keeps_its_place(self):
-        self.assertEqual(
-            classify_note_provider("openai_compatible", "https://api.avalai.ir/v1"),
-            "avalai",
-        )
-
     def test_check_rejects_avalai_api_families_other_than_chat_completions(self):
         for base, expected in (
             ("https://api.avalai.ir/user/v1", "User API"),
@@ -589,12 +585,17 @@ class CheckTests(unittest.TestCase):
         )
 
     def test_note_not_configured_is_a_warning_only(self):
-        settings = self.make(NOTE_API_KEY="")
+        settings = self.make(
+            AVALAI_API_KEY="", GEMINI_API_KEY="", OPENROUTER_API_KEY="", NOTE_API_KEY="",
+        )
         problems = check(settings)
         self.assertTrue(any("raw transcripts only" in p for p in problems))
 
     def test_unsupported_note_slot_degrades_to_transcript_only_advisory(self):
-        settings = self.make(NOTE_PROVIDER="anthropic", NOTE_MODEL="")
+        settings = self.make(
+            AVALAI_API_KEY="", GEMINI_API_KEY="", OPENROUTER_API_KEY="",
+            NOTE_PROVIDER="anthropic", NOTE_MODEL="",
+        )
         self.assertFalse(settings.note_configured)
         problems = check(settings)
         self.assertTrue(any(is_advisory(p) and "raw transcripts only" in p for p in problems))
@@ -705,7 +706,6 @@ class ShippedDefaultTests(unittest.TestCase):
 
     def test_note_performance_defaults(self):
         self.assertEqual(self.settings.note_ttfb_timeout, 60.0)
-        self.assertEqual(self.settings.note_hedge_after, 0.0)
         self.assertEqual(self.settings.note_pack_target_chars, 20000)
         self.assertEqual(self.settings.note_concurrency, 3)
         self.assertTrue(self.settings.note_structured_output)
@@ -720,7 +720,6 @@ class ShippedDefaultTests(unittest.TestCase):
             os.environ,
             env(
                 NOTE_TTFB_TIMEOUT_SECONDS="0",
-                NOTE_HEDGE_AFTER_SECONDS="0",
                 NOTE_STRUCTURED_OUTPUT="false",
                 NOTE_PROGRESSIVE_BOOKLET="0",
                 NOTE_OPENROUTER_THROUGHPUT="0",
@@ -730,7 +729,6 @@ class ShippedDefaultTests(unittest.TestCase):
         ):
             settings = from_env(env_file="/nonexistent")
         self.assertEqual(settings.note_ttfb_timeout, 0.0)
-        self.assertEqual(settings.note_hedge_after, 0.0)
         self.assertEqual(settings.note_concurrency, 2)
         self.assertFalse(settings.note_structured_output)
         self.assertFalse(settings.note_progressive_booklet)
@@ -757,7 +755,8 @@ class SettingsSurfaceTests(unittest.TestCase):
 
     def test_shared_note_controls_remain_in_settings(self):
         base = Settings.__dataclass_fields__
-        self.assertIn("note_provider", base)
+        self.assertNotIn("note_provider", base)
+        self.assertNotIn("note_api_key", base)
         self.assertIn("raw_text_profile", base)
         self.assertIn("note_concurrency", base)
 

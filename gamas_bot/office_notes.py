@@ -12,19 +12,20 @@ import asyncio
 import logging
 import re
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Iterable
 
 from .config import Settings
 from .doc_extract import DocChunk, DocSection, chunk_sections
 from .learning import MAX_MODEL_INPUT_CHARS
-from .llm import LLMError, complete_json
+from .llm import complete_json
 from .document_model import NormalizedDocument, SourceBlock
 from .notes import (
     MAX_SOURCE_LOCATORS_PER_SECTION,
     QUALITY_RECOVERED,
     NoteQualityError,
     NoteSection,
+    SectionGenerationError,
     StructuredNotes,
     StructuringError,
     compile_will_run,
@@ -35,6 +36,7 @@ from .notes import (
     structure_document,
 )
 from .notes_evidence import SignalAudit, audit_notes, content_words, extract_signals, split_sentences
+from .booklet.failure_policy import RECOVERABLE_PROVIDER_ERRORS
 
 logger = logging.getLogger(__name__)
 
@@ -358,6 +360,7 @@ def basic_source_booklet(
         title=title or "جزوهٔ منبع‌محور",
         sections=tuple(sections),
         final_review=(review_source,) if review_source else (),
+        quality_state=QUALITY_RECOVERED,
     )
 
 
@@ -535,7 +538,40 @@ async def generate_full_booklet(
             on_stage=on_stage,
             on_incomplete=on_incomplete,
         )
-    except (LLMError, StructuringError) as exc:
+    except SectionGenerationError as exc:
+        logger.warning("Office booklet generation incomplete failures=%d", len(exc.failures))
+        partial = exc.partial_notes
+        if partial is not None and partial.sections:
+            # Keep completed, validated sections alongside a verbatim
+            # source-only rendering of all input. This artifact is explicitly
+            # RECOVERED, has no falsely complete input-range claim, and still
+            # retains the failed-range diagnostics.
+            from .booklet.merge import merge_structured_notes
+
+            try:
+                recovered = merge_structured_notes([partial, fallback])
+                recovered = replace(
+                    recovered, quality_state=QUALITY_RECOVERED,
+                    failed_sections=exc.failures, input_ranges=(),
+                )
+                if getattr(settings, "note_strict_grounding", False):
+                    recovered, report = gate_notes(recovered, source, strict=True, mode="full")
+                    recovered = enforce_final_acceptance(
+                        recovered, report, mode="full", stage="office_partial_recovery",
+                        allow_incomplete=True,
+                    )
+                    recovered = replace(
+                        recovered, quality_state=QUALITY_RECOVERED,
+                        failed_sections=exc.failures, input_ranges=(),
+                    )
+                return recovered, True
+            except (NoteQualityError, StructuringError) as recovery_error:
+                logger.warning(
+                    "Office partial merge rejected; using complete source fallback error=%s",
+                    type(recovery_error).__name__,
+                )
+        return fallback, True
+    except (*RECOVERABLE_PROVIDER_ERRORS, StructuringError) as exc:
         logger.warning("Office full booklet using source fallback error=%s", type(exc).__name__)
         return fallback, True
     if not getattr(settings, "note_strict_grounding", False):
@@ -724,7 +760,7 @@ async def generate_compact_notes(
                         schema=compact_notes_response_schema(),
                         task="COMPACT_NOTES",
                     )
-                except LLMError as exc:
+                except RECOVERABLE_PROVIDER_ERRORS as exc:
                     logger.warning(
                         "Office compact chunk using extractive fallback index=%d error=%s",
                         index,

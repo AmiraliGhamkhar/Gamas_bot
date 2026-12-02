@@ -714,7 +714,6 @@ class AdminScreenTests(unittest.IsolatedAsyncioTestCase):
             db_path=root / "bot.db",
             temp_dir=root / "tmp",
             admin_ids=frozenset({ADMIN_ID}),
-            note_api_key="",
         )
         self.settings.temp_dir.mkdir(parents=True, exist_ok=True)
         self.db = Database(self.settings.db_path)

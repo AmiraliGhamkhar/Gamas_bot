@@ -1,5 +1,11 @@
 # Prompt 1 — Final Report: Global Outline as the Authoritative Source of Truth
 
+> **Archived material — not current documentation.** This file records an earlier
+> checkout or deployment procedure. Commands, settings, module names and
+> behavior may be obsolete. Use the [current documentation index](../README.md)
+> and [current deployment guide](../DEPLOYMENT.md) for live instructions.
+
+
 ## 1. Root cause
 
 The booklet pipeline generated a Global Outline but **the outline never drove

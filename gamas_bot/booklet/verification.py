@@ -30,13 +30,14 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from .. import notes as n
+from ..config import MAX_NOTE_REPAIR_BUDGET
 from ..document_model import (
     PLAN_SCHEMA_VERSION,
     ContentPlan,
     NormalizedDocument,
     PlannedTopic,
 )
-from ..llm import LLMError, booklet_input_budget
+from ..llm import booklet_input_budget
 from ..semantic_segments import build_semantic_topics
 from ..textnorm import normalize_for_compare
 from ..transcript import sentence_spans
@@ -54,16 +55,57 @@ from .evidence import (
     validate_table,
 )
 from .planning import _signals as planning_signals
-from .repair import DEFAULT_REPAIR_ROUNDS, MAX_REPAIR_ROUNDS, REPAIRABLE_ISSUE_CODES
 from .telemetry import current_telemetry, record_call
+from .failure_policy import RECOVERABLE_PROVIDER_ERRORS
 
 if TYPE_CHECKING:
     from ..document_model import ContentPlan, NormalizedDocument
     from ..notes import StructuredNotes
 
+#: Defects the targeted section repair is allowed to address. Structural
+#: defects are included only when they can be corrected within the identified
+#: section; global/title failures remain deterministic acceptance blockers.
+REPAIRABLE_ISSUE_CODES = frozenset(
+    {
+        "number_mismatch",
+        "unit_mismatch",
+        "date_mismatch",
+        "unsupported_term",
+        "unsupported_claim",
+        "unsupported_table",
+        "semantic_contradiction",
+        "missing_number",
+        "missing_date",
+        "missing_term",
+        "missing_topic",
+        "missing_source_block",
+        "missing_dimension",
+        "invalid_table_shape",
+    }
+)
+
+def repair_budget_for_booklet(configured_budget: int, section_count: int, topic_count: int) -> int:
+    """Return a bounded request allowance scaled to booklet size.
+
+    The single operator setting is a ceiling. The per-booklet allowance grows
+    by one request per two sections/topics, rounded up, and never exceeds the
+    configured value or the hard safety ceiling.
+    """
+    configured = max(0, min(int(configured_budget), MAX_NOTE_REPAIR_BUDGET))
+    if configured == 0:
+        return 0
+    size = max(1, int(section_count), int(topic_count))
+    return min(configured, (size + 1) // 2)
+
+
+def actionable_gaps(report: "VerificationReport | None") -> bool:
+    """Whether the canonical verifier reports a defect its node repair can fix."""
+    return bool(report and not report.passed and any(
+        issue.code in REPAIRABLE_ISSUE_CODES or issue.code.startswith("missing_")
+        for issue in report.issues
+    ))
+
 __all__ = [
-    "DEFAULT_REPAIR_ROUNDS",
-    "MAX_REPAIR_ROUNDS",
     "REPAIRABLE_ISSUE_CODES",
     "VerificationAnswer",
     "VerificationIssue",
@@ -104,6 +146,14 @@ class VerificationAnswer:
     summary: str = ""
 
     def as_dict(self) -> dict[str, Any]:
+        """Serialize the answer with the four acceptance dimensions kept separate.
+
+        ``coverage`` below remains the processing-range compatibility view;
+        ``verification_dimensions`` is the explicit architectural view and
+        never averages range, completeness, structure, or evidence together.
+        """
+        report = self.report
+        completeness = self.completeness
         return {
             "source_processed": self.source_processed,
             "all_planned_sections_generated": self.all_planned_sections_generated,
@@ -112,6 +162,30 @@ class VerificationAnswer:
             "failed_sections": self.failed_sections,
             "repaired_sections": self.repaired_sections,
             "passed": self.passed,
+            "verification_dimensions": {
+                "source_coverage": {
+                    "complete": self.coverage.complete,
+                    "missing_length": self.coverage.missing_length,
+                    "uncovered_ranges": self.uncovered_ranges,
+                    "provenance": completeness.range.as_dict() if completeness is not None else None,
+                },
+                "semantic_completeness": {
+                    "semantic": completeness.semantic.as_dict() if completeness is not None else None,
+                    "detail": completeness.detail.as_dict() if completeness is not None else None,
+                },
+                "structural_validity": {
+                    "score": report.structural_score if report is not None else None,
+                },
+                "content_correctness": {
+                    "score": report.evidence_score if report is not None else None,
+                },
+            },
+            "verification_calls": self.report.verification_calls if self.report is not None else 0,
+            "repair_calls": self.report.repair_calls if self.report is not None else 0,
+            "repair_budget": self.report.repair_budget if self.report is not None else None,
+            "repair_budget_exhausted": (
+                self.report.repair_budget_exhausted if self.report is not None else False
+            ),
             "coverage": {
                 "source_length": self.coverage.source_length,
                 "covered_length": self.coverage.covered_length,
@@ -164,9 +238,8 @@ def diagnose(
     planned_ids = {topic.id for topic in getattr(plan, "topics", ())}
     generated_ids = {getattr(s, "topic_id", None) for s in getattr(notes, "sections", ())}
     missing_topics = [i for i in report.issues if i.code == "missing_topic"]
-    all_planned = (not missing_topics) and (
-        not planned_ids or bool(planned_ids & {i for i in generated_ids if i})
-    )
+    generated_topic_ids = {topic_id for topic_id in generated_ids if topic_id}
+    all_planned = not missing_topics and planned_ids.issubset(generated_topic_ids)
 
     # Q3: generated sections cover their assigned ranges -> every section has a
     # valid, in-bounds source range and the union covers the source.
@@ -296,7 +369,6 @@ class VerificationIssue:
 class RepairAttempt:
     """Observable record of a single targeted repair attempt."""
 
-    round_index: int
     target_kind: str  # "section" | "topic"
     target_id: str
     issue_codes: tuple[str, ...]
@@ -306,12 +378,28 @@ class RepairAttempt:
 
 @dataclass
 class VerificationReport:
+    """Deterministic and semantic verification findings for one artifact.
+
+    ``coverage_score`` is a verifier-local diagnostic ratio retained for API
+    compatibility; it is not source-range coverage or semantic completeness.
+    Those are reported independently by :class:`VerificationAnswer` and
+    :class:`~gamas_bot.booklet.completeness.BookletCompleteness`. Structural
+    validity and evidence/content correctness likewise keep their own scores.
+    """
+
     passed: bool
     issues: list[VerificationIssue]
     coverage_score: float
     structural_score: float
     evidence_score: float
     repair_attempts: tuple[RepairAttempt, ...] = ()
+    verification_calls: int = 0
+    repair_calls: int = 0
+    repair_budget: int | None = None
+    #: True when the configured allowance was depleted, or zero blocked an
+    #: actionable repair; it can remain true even if deterministic cleanup
+    #: later removes the assertion that motivated repair.
+    repair_budget_exhausted: bool = False
 
     @property
     def repaired_targets(self) -> list[str]:
@@ -923,13 +1011,8 @@ _REPAIRABLE = REPAIRABLE_ISSUE_CODES
 
 
 def _repair_needed(report: "VerificationReport") -> bool:
-    """Whether the verification report still holds actionable coverage/factual gaps."""
-    if report.passed:
-        return False
-    return any(
-        issue.code in _REPAIRABLE or issue.code.startswith("missing_")
-        for issue in report.issues
-    )
+    """Internal spelling retained for the canonical repair loop."""
+    return actionable_gaps(report)
 
 
 _ROOT_FIELD = re.compile(r"^(\w+)\[(\d+)\]")
@@ -945,18 +1028,31 @@ def _semantic_key(finding: _Finding) -> tuple:
 
 
 class _VerificationRun:
-    def __init__(self, source: _Source, router: n.SectionWriter) -> None:
+    def __init__(self, source: _Source, router: n.SectionWriter, notes: n.StructuredNotes) -> None:
         self.source = source
         self.router = router
         self.settings = router.settings
         self.strict = self.settings.note_strict_grounding
         self.allow_reasoning = self.strict and self.settings.note_quality_gate == "repair"
-        self.semantic_attempts = 0
+        previous = getattr(notes, "verification_report", None)
+        self.verification_calls = getattr(previous, "verification_calls", 0)
+        self.repair_calls = getattr(previous, "repair_calls", 0)
+        prior_budget = getattr(previous, "repair_budget", None)
+        self.repair_call_budget = (
+            prior_budget
+            if prior_budget is not None
+            else repair_budget_for_booklet(
+                self.settings.note_repair_budget, len(notes.sections), len(source.topics)
+            )
+        )
+        self.repair_budget_exhausted = bool(getattr(previous, "repair_budget_exhausted", False))
         self.semantic_cache: dict[tuple, str] = {}
-        self.repair_history: list[RepairAttempt] = []
-        self._attempted_targets: set[tuple[str, str, tuple[str, ...]]] = set()
+        self.repair_history: list[RepairAttempt] = list(getattr(previous, "repair_attempts", ()))
+        self.attempted_targets: set[tuple[str, str]] = {
+            (attempt.target_kind, attempt.target_id) for attempt in self.repair_history
+        }
         self.schema = n._response_schema(self.settings)
-        self.repair_budget = self.capacity(_REPAIR_PROMPT, self.schema, "BOOKLET_REPAIR")
+        self.repair_request_budget_chars = self.capacity(_REPAIR_PROMPT, self.schema, "BOOKLET_REPAIR")
         self.semantic_budget = self.capacity(_SEMANTIC_PROMPT, None, "BOOKLET_VERIFY") if self.allow_reasoning else 0
 
     def capacity(self, system: str, schema: dict | None, task: str) -> int:
@@ -965,15 +1061,49 @@ class _VerificationRun:
         capacity = min(n.COMPILE_HARD_MAX_CHARS, int(tokens * settings.llm_token_estimation_chars_per_token))
         return min(capacity, settings.note_compile_max_chars) if settings.note_compile_max_chars > 0 else capacity
 
-    async def request(self, system: str, request: str, *, task: str, schema: dict | None) -> dict | None:
+    async def request(
+        self, system: str, request: str, *, task: str, schema: dict | None,
+        unit_id: str = "", topic_ids: tuple[str, ...] | None = None,
+        source_range: tuple[int, int] | None = None,
+        source_block_ids: tuple[str, ...] = (), section_ids: tuple[str, ...] = (),
+    ) -> dict | None:
+        checkpoint = getattr(self.router, "checkpoint", None)
+        request_id = f"{task.lower()}:{len(checkpoint.lineage_events) + 1}" if checkpoint is not None else ""
+        linked_topics = topic_ids if topic_ids is not None else tuple(self.source.topics)
+        if checkpoint is not None:
+            checkpoint.record_event(
+                stage="model_request", event=f"{task.lower()}_request", status="started",
+                request_id=request_id, unit_id=unit_id, topic_ids=linked_topics,
+                source_range=source_range, source_block_ids=source_block_ids,
+                section_ids=section_ids,
+            )
         try:
             async with self.router.semaphore:
                 record_call(task, system=system, user=request,
                             chars_per_token=self.settings.llm_token_estimation_chars_per_token)
-                return await n.complete_json(self.router.session, self.settings, system=system, user=request,
-                                             task=task, schema=schema, adaptive_capacity=True, strict_json=True,
-                                             sampling_temperature=0.0)
-        except (LLMError, n.StructuringError, ValueError) as exc:
+                if task == "BOOKLET_VERIFY":
+                    self.verification_calls += 1
+                elif task == "BOOKLET_REPAIR":
+                    self.repair_calls += 1
+                response = await n.complete_json(self.router.session, self.settings, system=system, user=request,
+                                                 task=task, schema=schema, adaptive_capacity=True, strict_json=True,
+                                                 sampling_temperature=0.0)
+            if checkpoint is not None:
+                checkpoint.record_event(
+                    stage="model_response", event=f"{task.lower()}_response", status="received",
+                    request_id=request_id, unit_id=unit_id, topic_ids=linked_topics,
+                    source_range=source_range, source_block_ids=source_block_ids,
+                    section_ids=section_ids,
+                )
+            return response
+        except (*RECOVERABLE_PROVIDER_ERRORS, n.StructuringError, ValueError) as exc:
+            if checkpoint is not None:
+                checkpoint.record_event(
+                    stage="model_response", event=f"{task.lower()}_response", status="failed",
+                    request_id=request_id, unit_id=unit_id, topic_ids=linked_topics,
+                    source_range=source_range, source_block_ids=source_block_ids,
+                    section_ids=section_ids, reason=type(exc).__name__,
+                )
             logger.info("booklet verification request retained baseline task=%s reason=%s", task, type(exc).__name__)
             return None
 
@@ -988,7 +1118,7 @@ class _VerificationRun:
                 if _semantic_key(f) not in self.semantic_cache:
                     pending[f.index].setdefault(_semantic_key(f), f)
             for node in sorted(pending.values(), key=lambda node: min(_SEVERITY[f.issue.severity] for f in node.values())):
-                if self.semantic_attempts >= _MAX_SEMANTIC_CALLS:
+                if self.verification_calls >= _MAX_SEMANTIC_CALLS:
                     break
                 subset = list(node.values())[:_MAX_CLAIMS_PER_CHECK]
                 ids = {f"q{i}": finding for i, finding in enumerate(subset, 1)}
@@ -998,7 +1128,6 @@ class _VerificationRun:
                                                   for key, f in ids.items()]}, ensure_ascii=False)
                 if len(message) > self.semantic_budget:
                     continue
-                self.semantic_attempts += 1
                 payload = await self.request(_SEMANTIC_PROMPT, message, task="BOOKLET_VERIFY", schema=None)
                 verdicts = payload.get("verdicts") if isinstance(payload, dict) else None
                 accepted: dict[str, str] = {}
@@ -1041,10 +1170,9 @@ class _VerificationRun:
                 nodes[("topic", issue.topic_id)].append(finding)
         return sorted(nodes.values(), key=lambda node: min(_SEVERITY[f.issue.severity] for f in node))
 
-    def _record_repair(self, *, round_index: int, target_kind: str, target_id: str,
+    def _record_repair(self, *, target_kind: str, target_id: str,
                        issue_codes: tuple[str, ...], status: str, reason: str = "") -> None:
         attempt = RepairAttempt(
-            round_index=round_index,
             target_kind=target_kind,
             target_id=target_id,
             issue_codes=issue_codes,
@@ -1053,26 +1181,16 @@ class _VerificationRun:
         )
         self.repair_history.append(attempt)
         logger.info(
-            "booklet repair attempt round=%d target=%s:%s status=%s reason=%s issues=%s",
-            round_index, target_kind, target_id, status, reason or "ok", ",".join(issue_codes),
+            "booklet repair attempt target=%s:%s status=%s reason=%s issues=%s",
+            target_kind, target_id, status, reason or "ok", ",".join(issue_codes),
         )
 
-    async def repair(self, draft: n.StructuredNotes, check: _Check, *, round_index: int = 1) -> tuple[n.StructuredNotes, bool]:
+    async def repair(self, draft: n.StructuredNotes, check: _Check) -> tuple[n.StructuredNotes, bool]:
         if self.settings.note_quality_gate != "repair" or not (self.strict or self.settings.note_completeness_fill):
             return draft, False
-        targets = self.repair_targets(check)
-        configured = self.settings.note_max_repair_attempts
-        # -1 visits every identified node once; it is bounded by the actual
-        # findings, never by an unbounded re-verification loop. Zero disables
-        # repair, preserving the existing operator control.
-        max_attempts = len(targets) if configured < 0 else min(configured, len(targets))
-        attempts = 0
         initial_sections = list(draft.sections)
-        result = list(draft.sections)
-        changed = False
-        for findings in targets:
-            if attempts >= max_attempts:
-                break
+        pending: list[tuple[list[_Finding], n.NoteSection | None, int | None, str, str]] = []
+        for findings in self.repair_targets(check):
             anchor = findings[0]
             if not self.strict and not anchor.issue.code.startswith("missing_"):
                 continue
@@ -1084,22 +1202,31 @@ class _VerificationRun:
                 if original is not None
                 else (anchor.issue.topic_id or anchor.issue.section_id or "unknown")
             )
+            if (target_kind, target_id) not in self.attempted_targets:
+                pending.append((findings, original, index, target_kind, target_id))
+        max_attempts = max(0, self.repair_call_budget - self.repair_calls)
+        if not pending:
+            return draft, False
+        if max_attempts == 0:
+            self.repair_budget_exhausted = True
+            return draft, False
+        attempts = 0
+        result = list(draft.sections)
+        changed = False
+        for findings, original, index, target_kind, target_id in pending:
+            if attempts >= max_attempts:
+                self.repair_budget_exhausted = True
+                break
+            anchor = findings[0]
+            self.attempted_targets.add((target_kind, target_id))
             issue_codes = tuple(sorted({f.issue.code for f in findings}))
-            target_key = (target_kind, target_id, issue_codes)
-            if target_key in self._attempted_targets:
-                self._record_repair(
-                    round_index=round_index, target_kind=target_kind, target_id=target_id,
-                    issue_codes=issue_codes, status="skipped_repeated", reason="already_attempted",
-                )
-                continue
-            self._attempted_targets.add(target_key)
             topic = self.source.topics.get(anchor.issue.topic_id or "")
             scope = self.source.scope(original) if original is not None else self.source.by_topic.get(anchor.issue.topic_id or "", _Evidence((), ""))
             if original is None and all(f.issue.code == "missing_source_block" for f in findings):
                 scope = self.source.evidence([ref for finding in findings for ref in finding.issue.source_references])
             if not scope.text.strip():
                 self._record_repair(
-                    round_index=round_index, target_kind=target_kind, target_id=target_id,
+                    target_kind=target_kind, target_id=target_id,
                     issue_codes=issue_codes, status="failed", reason="no_evidence",
                 )
                 continue
@@ -1109,7 +1236,7 @@ class _VerificationRun:
                 if (exact := _closest(finding.assertion or finding.evidence, sentences))))
             if not evidence.strip() or len(evidence) > _MAX_EVIDENCE_CHARS:
                 self._record_repair(
-                    round_index=round_index, target_kind=target_kind, target_id=target_id,
+                    target_kind=target_kind, target_id=target_id,
                     issue_codes=issue_codes, status="failed", reason="evidence_budget_exceeded",
                 )
                 continue
@@ -1123,31 +1250,47 @@ class _VerificationRun:
                            for f in findings[:_MAX_REPAIR_ISSUES_PER_NODE]],
                 "preserve": "Preserve all unaffected content, heading, order and provenance. Do not edit other sections.",
             }, ensure_ascii=False)
-            if len(request) > self.repair_budget:
+            if len(request) > self.repair_request_budget_chars:
                 self._record_repair(
-                    round_index=round_index, target_kind=target_kind, target_id=target_id,
+                    target_kind=target_kind, target_id=target_id,
                     issue_codes=issue_codes, status="failed", reason="request_budget_exceeded",
                 )
                 continue
+            linked_topic = anchor.issue.topic_id or (original.topic_id if original is not None else "")
+            source_range: tuple[int, int] | None = None
+            if original is not None:
+                identity = _GENERATED_RANGE.fullmatch(original.section_id)
+                if identity is not None:
+                    source_range = (int(identity[2]), int(identity[3]))
+            if source_range is None and scope.refs:
+                blocks = [self.source.blocks[ref] for ref in scope.refs if ref in self.source.blocks]
+                if blocks:
+                    source_range = (min(block.start_offset for block in blocks),
+                                    max(block.end_offset for block in blocks))
             attempts += 1
-            payload = await self.request(_REPAIR_PROMPT, request, task="BOOKLET_REPAIR", schema=self.schema)
+            payload = await self.request(
+                _REPAIR_PROMPT, request, task="BOOKLET_REPAIR", schema=self.schema,
+                unit_id=target_id, topic_ids=(linked_topic,) if linked_topic else (),
+                source_range=source_range, source_block_ids=scope.refs,
+                section_ids=(original.section_id,) if original is not None and original.section_id else (),
+            )
             if not isinstance(payload, dict) or not isinstance(payload.get("sections"), list) or len(payload["sections"]) != 1:
                 self._record_repair(
-                    round_index=round_index, target_kind=target_kind, target_id=target_id,
+                    target_kind=target_kind, target_id=target_id,
                     issue_codes=issue_codes, status="failed", reason="invalid_payload",
                 )
                 continue
             raw = payload["sections"][0]
             if n._contains_forbidden_booklet_metadata(raw) or not isinstance(raw, dict) or not isinstance(raw.get("heading"), str) or not raw["heading"].strip():
                 self._record_repair(
-                    round_index=round_index, target_kind=target_kind, target_id=target_id,
+                    target_kind=target_kind, target_id=target_id,
                     issue_codes=issue_codes, status="failed", reason="forbidden_or_invalid_section",
                 )
                 continue
             candidate = n.NoteSection.from_payload(raw, 1)
             if candidate is None:
                 self._record_repair(
-                    round_index=round_index, target_kind=target_kind, target_id=target_id,
+                    target_kind=target_kind, target_id=target_id,
                     issue_codes=issue_codes, status="failed", reason="parse_failed",
                 )
                 continue
@@ -1157,7 +1300,7 @@ class _VerificationRun:
                                     source_locators=original.source_locators)
                 if not _preserves_node(original, candidate, findings):
                     self._record_repair(
-                        round_index=round_index, target_kind=target_kind, target_id=target_id,
+                        target_kind=target_kind, target_id=target_id,
                         issue_codes=issue_codes, status="failed", reason="preservation_failed",
                     )
                     continue
@@ -1168,7 +1311,7 @@ class _VerificationRun:
                                                           if self.source.valid_locator(locator, scope)))
             else:
                 self._record_repair(
-                    round_index=round_index, target_kind=target_kind, target_id=target_id,
+                    target_kind=target_kind, target_id=target_id,
                     issue_codes=issue_codes, status="failed", reason="unknown_topic",
                 )
                 continue
@@ -1177,14 +1320,14 @@ class _VerificationRun:
             known = {_finding_key(f) for f in before if f.issue.severity == "critical"}
             if any(f.issue.severity == "critical" and _finding_key(f) not in known for f in local):
                 self._record_repair(
-                    round_index=round_index, target_kind=target_kind, target_id=target_id,
+                    target_kind=target_kind, target_id=target_id,
                     issue_codes=issue_codes, status="failed", reason="new_critical_issue",
                 )
                 continue
             if original is not None:
                 if candidate == original or not _improves_node(original, candidate, findings, before, local):
                     self._record_repair(
-                        round_index=round_index, target_kind=target_kind, target_id=target_id,
+                        target_kind=target_kind, target_id=target_id,
                         issue_codes=issue_codes, status="failed", reason="no_improvement",
                     )
                     continue
@@ -1194,10 +1337,10 @@ class _VerificationRun:
                 result.append(candidate)
             changed = True
             self._record_repair(
-                round_index=round_index, target_kind=target_kind, target_id=target_id,
+                target_kind=target_kind, target_id=target_id,
                 issue_codes=issue_codes, status="succeeded",
             )
-        logger.info("booklet node repair round=%d attempts=%d cap=%d changed=%s", round_index, attempts, max_attempts, changed)
+        logger.info("booklet node repair calls=%d budget=%d changed=%s", attempts, max_attempts, changed)
         if not changed:
             return draft, False
         # Missing nodes are inserted into plan order without moving baseline
@@ -1221,6 +1364,13 @@ def _correction(code: str, description: str) -> str:
 
 def _local_check(section: n.NoteSection, scope: _Evidence, *, strict: bool) -> list[_Finding]:
     findings, _, _ = _section_evidence(section, 0, scope, semantic=False, deep_tables=strict)
+    for table_index, table in enumerate(section.all_tables):
+        if (not table.headers or not table.rows
+                or any(len(row) != len(table.headers) for row in table.rows)):
+            findings.append(_issue(
+                "invalid_table_shape", "medium", "Table rows do not match their columns.",
+                section=section, index=0, evidence=scope, field=f"tables[{table_index}]",
+            ))
     local = n.StructuredNotes(sections=(section,))
     if strict:
         _, audit = n.gate_notes(local, scope.text, strict=False)
@@ -1244,7 +1394,9 @@ def _affected_table_rows(findings: Sequence[_Finding], position: int) -> set[int
         field = re.sub(r"^sections\[\d+\]\.", "", finding.field)
         if not field.startswith(f"tables[{position}]"):
             continue
-        if finding.issue.severity != "critical" and finding.issue.code not in ("semantic_contradiction", "unsupported_table"):
+        if finding.issue.severity != "critical" and finding.issue.code not in (
+            "semantic_contradiction", "unsupported_table", "invalid_table_shape"
+        ):
             continue
         match = _TABLE_ROW.match(field)
         if not match:
@@ -1262,7 +1414,9 @@ def _preserves_node(before: n.NoteSection, after: n.NoteSection, findings: Seque
     bad: dict[tuple[str, int], set[str]] = defaultdict(set)
     for finding in findings:
         field = re.sub(r"^sections\[\d+\]\.", "", finding.field)
-        if finding.issue.severity == "critical" or finding.issue.code in ("semantic_contradiction", "unsupported_table"):
+        if finding.issue.severity == "critical" or finding.issue.code in (
+            "semantic_contradiction", "unsupported_table", "invalid_table_shape"
+        ):
             match = _ROOT_FIELD.match(field)
             if match:
                 bad[(match[1], int(match[2]))].add(_literal(finding.assertion))
@@ -1303,6 +1457,10 @@ def _improves_node(before: n.NoteSection, after: n.NoteSection, targets: Sequenc
     before_text = n.section_plain_text(before)
     for target in targets:
         code = target.issue.code
+        if code == "invalid_table_shape" and not any(
+            finding.issue.code == code for finding in new
+        ):
+            return True
         if code in ("missing_number", "missing_date"):
             expected = _signals(target.evidence)
             now, prior = _signals(after_text), _signals(before_text)
@@ -1440,21 +1598,16 @@ def with_report(notes: n.StructuredNotes, report: VerificationReport, *, strict:
 
 async def verify_and_repair(notes: n.StructuredNotes, document: NormalizedDocument, plan: ContentPlan,
                             router: n.SectionWriter, *, allow_repair: bool = True,
-                            before_verify: Callable[[n.StructuredNotes], Awaitable[n.StructuredNotes]] | None = None,
-                            max_repair_rounds: int | None = None) -> n.StructuredNotes:
-    """Verify, then iteratively repair until no actionable gaps remain or rounds end.
+                            before_verify: Callable[[n.StructuredNotes], Awaitable[n.StructuredNotes]] | None = None
+                            ) -> n.StructuredNotes:
+    """Verify once, repair eligible targets within one bounded call budget, re-verify.
 
-    Each iteration is one verify/repair/verify cycle. A single repair pass
-    already visits every identified node once, so the loop mainly catches
-    *residual* gaps that only become visible after a prior repair (for example a
-    coverage gap that a later pass can restore from quoted source). The number of
-    rounds is bounded by :data:`MAX_REPAIR_ROUNDS` (a hard safety limit) and by
-    ``max_repair_rounds`` when supplied.
-
-    With the default ``max_repair_rounds=None`` the function runs exactly one
-    cycle, preserving the historical single-pass behaviour for existing callers.
+    Each target is considered at most once per booklet. A repair batch never
+    repeats even if its post-edit verification finds residual defects; those
+    remain explicit findings for fallback/reporting rather than starting another
+    potentially escalating LLM loop.
     """
-    run = _VerificationRun(_Source(document, plan), router)
+    run = _VerificationRun(_Source(document, plan), router, notes)
     if before_verify is not None:
         # Progressive delivery and editorial input get a deterministic preflight.
         # Paid semantic verification and the single repair pass only run on the
@@ -1478,22 +1631,17 @@ async def verify_and_repair(notes: n.StructuredNotes, document: NormalizedDocume
         telemetry = current_telemetry()
         if telemetry is not None:
             telemetry.note("verification_pre_gate", pre_gate)
-    rounds = 1 if max_repair_rounds is None else max(1, min(int(max_repair_rounds), MAX_REPAIR_ROUNDS))
-
     draft = notes
     current = await run.check(draft, reason=allow_semantic)
     edited = draft
-    if allow_repair:
-        for round_index in range(1, rounds + 1):
-            if not _repair_needed(current.report):
-                break
-            candidate, changed = await run.repair(edited, current, round_index=round_index)
-            if not changed:
-                break
+    if allow_repair and _repair_needed(current.report):
+        candidate, changed = await run.repair(edited, current)
+        if changed:
             edited = replace(
                 candidate,
                 quality_state=n.QUALITY_REPAIRED if candidate.quality_state == n.QUALITY_VERIFIED else candidate.quality_state,
             )
+            # Accept no edit before a full local and semantic re-verification.
             current = await run.check(edited, reason=allow_semantic)
     safe, withheld = _localize_unsafe(edited, current, run.source, strict=run.strict,
                                       fallback=router.settings.note_enable_deterministic_fallback)
@@ -1518,7 +1666,30 @@ async def verify_and_repair(notes: n.StructuredNotes, document: NormalizedDocume
         finalized = replace(fallback, quality_state=n.QUALITY_RECOVERED)
         final = await run.check(finalized, reason=False)
         withheld.append(_issue("source_only_fallback", "high", "No safe renderable draft remained; source text was retained.").issue)
-    final_report = replace(final.report, repair_attempts=tuple(run.repair_history))
-    logger.info("booklet verification issues=%d withheld=%d repair_attempts=%d semantic_calls=%d",
-                len(final.findings), len(withheld), len(run.repair_history), run.semantic_attempts)
-    return with_report(finalized, final_report, strict=run.strict, extra=withheld)
+    repair_enabled = router.settings.note_quality_gate == "repair" and (
+        run.strict or router.settings.note_completeness_fill
+    )
+    if allow_repair and repair_enabled and (
+        (run.repair_calls > 0 and run.repair_calls >= run.repair_call_budget)
+        or (run.repair_call_budget == 0 and _repair_needed(final.report))
+    ):
+        # Exhaustion means the call allowance is depleted, or a zero budget
+        # blocked an actionable repair. This remains true if local safety
+        # cleanup subsequently removes the problematic assertion.
+        run.repair_budget_exhausted = True
+    final_report = replace(
+        final.report,
+        repair_attempts=tuple(run.repair_history),
+        verification_calls=run.verification_calls,
+        repair_calls=run.repair_calls,
+        repair_budget=run.repair_call_budget,
+        repair_budget_exhausted=run.repair_budget_exhausted,
+    )
+    logger.info(
+        "booklet verification issues=%d withheld=%d verification_calls=%d repair_calls=%d",
+        len(final.findings), len(withheld), run.verification_calls, run.repair_calls,
+    )
+    result = with_report(finalized, final_report, strict=run.strict, extra=withheld)
+    if getattr(router, "checkpoint", None) is not None:
+        await router.save_checkpoint()
+    return result

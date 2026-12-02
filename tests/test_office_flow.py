@@ -84,8 +84,6 @@ class OfficeFlowTests(unittest.IsolatedAsyncioTestCase):
             temp_dir=self.root / "private-tmp",
             office_enabled=True,
             office_min_interval_seconds=0.0,
-            note_api_key="",
-            note_api_base_url="",
             note_providers=(),
         )
         self.settings.temp_dir.mkdir(parents=True, exist_ok=True)

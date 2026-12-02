@@ -10,14 +10,15 @@ production server, no web framework, and no external database.
 - Python 3.11–3.13
 - Terminal/SSH, cron or Task Scheduler, background processes, outbound TCP 443
   to Telegram and the AI providers
-- `ffmpeg` available for media normalization
+- PyAV wheels/install support for the selected Python/platform (media decode/encode runs in the bundled Python worker; no system `ffmpeg` executable is required)
 
 Install outside every web root (`public_html`, `www`, `htdocs`, `httpdocs`).
 Keep `.env` at `chmod 600` and `data/` at `chmod 700`.
 
-Minimum `.env` values: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_API_ID`,
-`TELEGRAM_API_HASH`, numeric `ADMIN_IDS`, one STT key. Full list:
-[Configuration](CONFIGURATION.md). Restart after every `.env` change.
+Set `TELEGRAM_BOT_TOKEN`, `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`, numeric
+`ADMIN_IDS`, and at least one STT key. The complete variable inventory is
+[`.env.example`](../.env.example); see [Configuration](CONFIGURATION.md) for the
+setup map. Restart after every `.env` change.
 
 ## cPanel deployment
 
@@ -55,16 +56,7 @@ web-root placement, the instance lock and Telegram reachability, and prints
 note; check the transcript button on the final results screen. Stop with
 **Ctrl+C** and wait for `stopped` before enabling cron.
 
-For a small (1 GiB) cPanel account, use a reduced profile before preflight
-(two concurrent 1 GiB downloads need ~4.125 GiB of free temporary space):
-
-```dotenv
-MAX_FILE_SIZE=134217728
-DOC_MAX_BYTES=134217728
-DOC_UNPACKED_MAX_BYTES=134217728
-MAX_CONCURRENT_DOWNLOADS=2
-TEMP_MIN_FREE_BYTES=67108864
-```
+For low-memory profiles, apply the tested settings in [Operations](OPERATIONS.md#host-sizing) before preflight.
 
 ### Cron watchdog (once per minute)
 
@@ -89,14 +81,10 @@ shell.
 ### cPanel Python App (Mini App + API + bot watchdog)
 
 The repository ships a single Passenger WSGI application in
-`passenger_wsgi.py` (entry point `application`). The same app serves:
-
-- `GET /app/` — the built Telegram Mini App SPA from `miniapp/dist/`
-- `/api/v1/*` — the Mini App JSON API (authenticated with Telegram
-  `X-Telegram-Init-Data`)
-- `GET /api/v1/health` — `{"status":"ok"}` (HTTP 200)
-- `GET /api/v1/healthz` — deep check for uptime monitors
-- `GET /` and `GET /health` — bot watchdog status (`running`/`starting`/`error`)
+`passenger_wsgi.py` (entry point `application`). It serves the built Mini App at
+`/app/` and the same-origin API at `/api/v1/*`. The API route and health-response
+contracts are in [API Contract](../API_CONTRACT.md); the root watchdog route and
+passive monitoring guidance are in [Operations](OPERATIONS.md#monitoring).
 
 **cPanel “Setup Python App” configuration**
 
@@ -116,12 +104,8 @@ long-running Telegram bot process alive.
 
 ### Mini App build and upload
 
-```bash
-cd miniapp
-npm ci
-npm run build
-npm test
-```
+Build the production bundle from `miniapp/` with `npm ci && npm run build`.
+The independent frontend test gate is documented in [Testing](TESTING.md#offline-gates).
 
 Build output: `miniapp/dist/` containing `index.html` and hashed files under
 `assets/`. Vite base is `/app/`.
@@ -132,6 +116,7 @@ copy at `/app/telegram-web-app.js` when that host is unreachable. Provide the
 fallback **before** building — it must be the official file:
 
 ```bash
+mkdir -p miniapp/public
 curl -fsSL https://telegram.org/js/telegram-web-app.js \
   -o miniapp/public/telegram-web-app.js
 ```
@@ -140,39 +125,7 @@ Upload the **contents** of the built `miniapp/dist/` directory to
 `/home/USER/gamas_bot/miniapp/dist/`. Do not place the dist inside
 `public_html` as a separate static site.
 
-### Status, stop and logs
-
-```bash
-python scripts/ensure_running.py status     # running (pid=…) | stopped | misconfigured
-python scripts/ensure_running.py stop
-python scripts/ensure_running.py restart
-tail -n 80 data/logs/bot.log
-tail -n 80 data/logs/launcher.err
-```
-
-Before maintenance, disable the cron job. After fixing a startup error,
-`ensure_running.py --force` bypasses the spawn throttle. Never delete
-`data/gamas.lock` while a process is alive and never use `pkill python` on
-shared hosting.
-
-### Update safely
-
-```bash
-cd "$HOME/gamas_bot"
-# 1. disable the cron job in cPanel
-python scripts/ensure_running.py stop
-python scripts/ensure_running.py status          # must print: stopped
-# 2. back up .env and data/ (see Operations)
-. .venv/bin/activate
-git pull --ff-only
-python -m pip install -r requirements.txt
-python -m gamas_bot --check
-python scripts/ensure_running.py --force
-```
-
-Re-enable cron only after `status` reports `running` and the log is clean.
-Migrations run at startup; there is no migration command. Never run older code
-against a migrated database — roll back code **and** data together.
+For updates and rollback, use [Operations](OPERATIONS.md#updates).
 
 ### Permissions and disk
 
@@ -200,17 +153,9 @@ notepad .env
 Install somewhere private, for example `C:\gamas\Gamas_bot` — not inside a
 OneDrive/Dropbox folder or any folder shared with other accounts.
 
-### Fill `.env`
-
-```dotenv
-TELEGRAM_BOT_TOKEN=123456:ABC...
-TELEGRAM_API_ID=1234567
-TELEGRAM_API_HASH=0123456789abcdef0123456789abcdef
-ADMIN_IDS=111111111
-SPEECHMATICS_API_KEY=...
-```
-
-`ADMIN_IDS` is numeric Telegram user IDs, not usernames. One STT key is enough.
+Edit `.env` using [Configuration](CONFIGURATION.md) and `.env.example` as the
+settings reference. `ADMIN_IDS` must contain numeric Telegram user IDs, not
+usernames.
 
 ### Check, then run
 
@@ -224,15 +169,6 @@ effective provider order, but not live keys. Fix every `FAIL`, review every
 `WARN`. Then send `/start` and a short voice note. Stop with **Ctrl+C** and
 wait for shutdown.
 
-### Run in the background
-
-```powershell
-.\\.venv\\Scripts\\python.exe scripts\\ensure_running.py start
-.\\.venv\\Scripts\\python.exe scripts\\ensure_running.py status
-.\\.venv\\Scripts\\python.exe scripts\\ensure_running.py stop
-.\\.venv\\Scripts\\python.exe scripts\\ensure_running.py restart
-```
-
 ### Keep it running after a reboot (Task Scheduler)
 
 ```powershell
@@ -245,18 +181,7 @@ Start-ScheduledTask -TaskName "GamasBot"
 Remove before maintenance with
 `Unregister-ScheduledTask -TaskName "GamasBot" -Confirm:$false`.
 
-### Update
-
-```powershell
-.\\.venv\\Scripts\\python.exe scripts\\ensure_running.py stop
-# back up .env and data\ first (see Operations)
-git pull --ff-only
-.\\.venv\\Scripts\\python.exe -m pip install -r requirements.txt
-.\\.venv\\Scripts\\python.exe -m gamas_bot --check
-.\\.venv\\Scripts\\python.exe scripts\\ensure_running.py --force
-```
-
-Stop on Git conflicts or local changes; never reset files to force an update.
+For safe updates and rollback, use [Operations](OPERATIONS.md#updates).
 
 ## Telegram BotFather configuration (Mini App)
 
@@ -265,65 +190,23 @@ Stop on Git conflicts or local changes; never reset files to force an update.
 3. Set Menu Button URL to: `https://<host>/app/`
 4. If configuring a Main Mini App, use the same URL.
 
-## Health-check URLs
-
-| URL | Expected response | Purpose |
-| --- | --- | --- |
-| `https://<host>/api/v1/health` | HTTP 200, `{"status":"ok"}` | Mini App API health |
-| `https://<host>/app/` | HTTP 200, Mini App HTML | SPA entry |
-| `https://<host>/health` | HTTP 200/503, watchdog status JSON | Bot watchdog status (monitor only) |
+For API health routes and responses, see [API contract](../API_CONTRACT.md#health).
+For passive monitoring, see [Operations](OPERATIONS.md#monitoring).
 
 ## Smoke test checklist
 
-1. `GET /api/v1/health` returns HTTP 200 and `{"status":"ok"}`.
-2. `GET /app/` loads the Mini App.
-3. Open the Mini App from the Telegram menu button. The app opens on **مرور**.
-4. **حساب من** shows identity/balance; **کیف پول** shows plans/rewards/payments/referrals.
-5. **کتابخانه** lists Study Packs and downloads an asset.
-6. **مرور** groups questions by Study Pack and records answers.
-7. **یک‌سؤال** loads a card, submits an answer, shows awarded points.
-8. Tabs are exactly **مرور · کتابخانه · یک‌سؤال · حساب من**.
-9. Unauthenticated protected API requests return 401.
-10. Existing bot workflows (uploads, payments, admin, referrals) still work.
+1. `python -m gamas_bot --check` passes and the bot starts without startup errors.
+2. `/start` responds and a supported short audio upload completes transcription.
+3. The Mini App opens at `/app/`; protected API requests require authentication.
+4. A user can review a Study Pack and submit an Explore answer.
+5. Payment, admin and referral workflows remain available.
 
-## Backup and restore
-
-Stop triggers and the bot, confirm `status` is `stopped`, then copy `.env` and
-the **whole** `data/` directory (database, `-wal`/`-shm` sidecars, session,
-receipts, logs). Copying only the `.db` file while it is live can lose WAL
-transactions.
-
-**cPanel**
-
-```bash
-umask 077
-BACKUP="$HOME/backups/gamas-$(date +%Y%m%d-%H%M%S)"
-mkdir -p "$BACKUP"
-cp -p .env "$BACKUP/"
-cp -a data "$BACKUP/"
-```
-
-**Windows PowerShell**
-
-```powershell
-$Backup = Join-Path $HOME ("Gamas-backups\" + (Get-Date -Format "yyyyMMdd-HHmmss"))
-New-Item -ItemType Directory -Path $Backup -Force | Out-Null
-Copy-Item .env -Destination $Backup
-Copy-Item data -Destination $Backup -Recurse
-```
-
-Keep backups encrypted and outside web roots, Cloud-sync folders and Git.
-Record `git rev-parse HEAD` and the Python version with each backup.
-
-**Restore:** stop triggers and the bot, move the current files aside, restore
-matching code + `.env` + the complete data set, reinstall dependencies, run
-`--check`, start, and read the log. Never mix a restored database with stale
-`-wal`/`-shm` files, never run older code against a newer schema, and never
-connect two copies of one Telegram session.
+For supported features and tab behavior, see [Features](FEATURES.md).
 
 ## Related
 
-- [Operations](OPERATIONS.md) — runtime, logs, monitoring, host sizing.
+- [Operations](OPERATIONS.md) — start/stop, updates, backups and restore, logs,
+  monitoring, retention and host sizing.
 - [Troubleshooting](TROUBLESHOOTING.md) — symptom → fix reference.
-- [Configuration](CONFIGURATION.md) — full settings reference.
-- [Providers](PROVIDERS.md) — model routes and budgets.
+- [Configuration](CONFIGURATION.md) and [`.env.example`](../.env.example) — setup map and variable inventory.
+- [Providers](PROVIDERS.md) — model routes, quotas and fallback behavior.

@@ -12,7 +12,7 @@ lines) with one module and a fixed call budget:
   deterministic merge is delivered instead;
 * **bounded command-driven repair**, ordered by critical faithfulness,
   coverage, and structural cleanup (by default at most one call per identified
-  node; ``NOTE_MAX_REPAIR_ATTEMPTS`` can impose a lower job-wide cap). Oversized
+  node; the configured booklet repair budget caps all repair requests). Oversized
   requests carry only affected sections and source evidence; an unsupported
   span that cannot be repaired is deterministically removed and re-audited;
 * **isolated map outcomes and deterministic recovery.** A failed provider or
@@ -34,11 +34,11 @@ import logging
 import re
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field as dataclass_field, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import aiohttp
 
-from .document_model import ContentPlan, NormalizedDocument, PlannedTopic, SourceBlock, SourceRange, normalize_source_text, plan_from_document
+from .document_model import ContentPlan, NormalizedDocument, PlannedTopic, SourceBlock, SourceRange, normalize_source_text
 
 try:
     import orjson as _orjson
@@ -81,18 +81,17 @@ from .booklet.telemetry import (
     enter_scope,
     exit_scope,
     record_call,
+    record_lineage_event,
 )
-from .config import Settings, note_routes, resolve_note_mode
+from .config import Settings, resolve_note_mode
 from .llm import (
     LLMContextOverflowError,
     LLMError,
     LLMOutputBudgetError,
     booklet_input_budget,
+    build_chunk_budget,
     complete_json,
 )
-from .llm_profiles import get_provider_profile, task_output_tokens
-from .llm_quota import estimate_tokens
-from .booklet.planning import maybe_refine_plan
 from .notes_evidence import (
     MIN_CLAIM_SUPPORT,
     NoteQualityReport,
@@ -130,6 +129,7 @@ from .transcript import split_transcript
 # historical import keeps working.
 # ===========================================================================
 
+from .booklet.failure_policy import is_recoverable_provider_failure
 from .booklet.fallback import (  # noqa: F401  (compatibility re-export)
     _fallback_title,
     deterministic_fallback_notes,
@@ -246,10 +246,6 @@ MAX_NOTE_CHUNKS = 200
 MAX_REPAIR_SIGNALS = 40
 #: Source characters of context handed to the repair pass per missing signal.
 REPAIR_WINDOW_CHARS = 160
-#: Legacy compatibility constant; actual node repair is controlled by the
-#: NOTE_MAX_REPAIR_ATTEMPTS setting and visits each selected node at most once.
-MAX_NOTE_REPAIR_ATTEMPTS = 3
-
 # Normalized, command-driven repair codes. They deliberately describe an
 # operation rather than a generic "repair the booklet" request, which makes a
 # bounded edit auditable and lets the repair prompt carry only the affected
@@ -889,7 +885,12 @@ def find_coverage_gaps(
     max_gaps: int = MAX_COVERAGE_GAPS,
     unit_ratio: float = COMPLETENESS_UNIT_RATIO,
 ) -> tuple[str, ...]:
-    """Source instructional units that the drafted sections do not represent."""
+    """Legacy sentence-overlap diagnostic; not an acceptance or repair gate.
+
+    The canonical booklet verifier uses plan/source-block obligations instead.
+    This helper remains available for older callers that need the historical
+    lexical estimate.
+    """
     source = instructional_source_text(source)
     covered = _coverage_inputs(notes, unit_ratio)
     gaps: list[str] = []
@@ -908,7 +909,12 @@ def assess_completeness(
     threshold: float = COMPLETENESS_THRESHOLD,
     unit_ratio: float = COMPLETENESS_UNIT_RATIO,
 ) -> CompletenessReport:
-    """Validate a draft's skeleton and source coverage (pure, no LLM)."""
+    """Return the historical lexical estimate (pure, no LLM).
+
+    Kept for compatibility and diagnostics; it does not replace
+    ``booklet.completeness.assess_booklet_completeness`` or the canonical
+    verifier's acceptance report.
+    """
     source = instructional_source_text(source)
     units = split_sentences(source)
     covered = _coverage_inputs(notes, unit_ratio)
@@ -936,13 +942,13 @@ def meets_completeness_threshold(
     return report.skeleton_complete and report.coverage >= floor
 
 
-#: System prompt for one bounded, strictly grounded coverage-fill request. It is
-#: the static booklet contract plus the fill rules, so the fill request shares
-#: the cached prefix of every other note request.
+#: Historical public prompt constant retained for compatibility. The live
+#: coverage/repair path now delegates to booklet.verification and does not issue
+#: a separate sentence-gap fill request.
 COVERAGE_FILL_SYSTEM_PROMPT = notes_system_prompt() + COVERAGE_FILL_RULES
 
 def build_fill_document(gaps, notes: StructuredNotes, source: str = "") -> str:
-    """Targeted repair request with only source excerpts relevant to the gaps."""
+    """Build the historical fill payload for legacy callers; not used in-loop."""
     selected_gaps = list(gaps)[:MAX_COVERAGE_GAPS]
     units = "\n".join(
         "- " + str(gap)[:COVERAGE_GAP_CHARS] for gap in selected_gaps
@@ -980,7 +986,9 @@ async def fill_coverage_gaps(
     from .booklet.verification import verify_and_repair
 
     document = NormalizedDocument.from_source_text(source)
-    plan = plan_from_document(document)
+    from .booklet.planning import build_content_plan
+
+    plan = await build_content_plan(document, settings, session)
     if len(plan.topics) == 1 and not any(section.topic_id for section in notes.sections):
         topic = plan.topics[0]
         notes = replace(notes, sections=tuple(replace(
@@ -1715,13 +1723,10 @@ def _repair_priority(report: NoteQualityReport) -> tuple[int, int, int, int, int
 
 
 def repair_improves(candidate: NoteQualityReport, current: NoteQualityReport) -> bool:
-    """Accept a safer artifact even when raw coverage does not rise.
+    """Legacy quality comparison retained for API compatibility.
 
-    A repair that removes an invented dose or unsupported sentence is strictly
-    better than its predecessor at unchanged coverage. Conversely, a candidate
-    that creates any *new* critical issue is never accepted. Small recall loss
-    is tolerated only when it buys a higher-priority faithfulness correction;
-    the final bounded fill pass may restore source-backed omissions later.
+    The live booklet repair loop does not call this helper; candidate acceptance
+    is determined by targeted local validation followed by full re-verification.
     """
     current_critical = _critical_issue_count(current)
     candidate_critical = _critical_issue_count(candidate)
@@ -1827,17 +1832,17 @@ def ensure_structured_booklet(notes: StructuredNotes, source: str) -> Structured
 def effective_chunk_chars(
     settings: Settings, *, system_prompt: str, extra_reserve_chars: int = 0
 ) -> int:
-    """Transport guardrail; the semantic plan, not this number, chooses topics."""
-    tokens = booklet_input_budget(
-        settings, system=system_prompt, user_metadata=" " * max(0, extra_reserve_chars),
+    """Return the authoritative safe source-character ceiling for one request."""
+    budget = build_chunk_budget(
+        settings, system=system_prompt,
+        user_metadata=" " * max(0, extra_reserve_chars),
         schema=_response_schema(settings), task="BOOKLET_GENERATION",
     )
-    if tokens <= 0:
+    if budget.input_tokens <= 0 or budget.chunk_char_ceiling <= 0:
         raise StructuringError(
-            "پنجرهٔ زمینهٔ مدل پس از کسر دستور جزوه، ساختار و سقف پاسخ، فضایی برای متن ورودی ندارد."
+            "پنجرهٔ زمینهٔ مدل پس از کسر دستور، قالب، سقف پاسخ و حاشیهٔ ایمنی، فضایی برای متن ورودی ندارد."
         )
-    provider_chars = max(1, int(tokens * settings.llm_token_estimation_chars_per_token))
-    return min(settings.note_chunk_chars, provider_chars) if settings.note_chunk_chars > 0 else provider_chars
+    return budget.chunk_char_ceiling
 
 
 def effective_compile_max_chars(
@@ -1894,21 +1899,62 @@ class SectionCheckpoint:
     plan: ContentPlan | None = None
     completed: dict[_SectionKey, StructuredNotes] = dataclass_field(default_factory=dict)
     split_reasons: dict[_SectionKey, str] = dataclass_field(default_factory=dict)
+    lineage_events: list[dict[str, Any]] = dataclass_field(default_factory=list)
+
+    def record_event(self, **event: Any) -> None:
+        record_lineage_event(self.lineage_events, **event)
 
     def to_payload(self) -> dict:
         return {
-            "version": 1, "fingerprint": self.fingerprint,
+            "version": 2, "fingerprint": self.fingerprint,
             "plan": self.plan.to_payload() if self.plan is not None else None,
             "completed": [[list(key), notes.to_payload()] for key, notes in sorted(self.completed.items())],
             "splits": [[list(key), reason] for key, reason in sorted(self.split_reasons.items())],
+            "lineage_events": list(self.lineage_events),
         }
 
     @classmethod
     def from_payload(cls, payload: object) -> SectionCheckpoint:
-        if not isinstance(payload, dict) or payload.get("version") != 1 or not isinstance(payload.get("fingerprint"), str):
+        if (not isinstance(payload, dict) or payload.get("version") not in (1, 2)
+                or not isinstance(payload.get("fingerprint"), str)):
             raise ValueError("invalid section checkpoint")
         plan = ContentPlan.from_payload(payload["plan"]) if payload.get("plan") is not None else None
         checkpoint = cls(payload["fingerprint"], plan)
+        if payload.get("version") == 2:
+            events = payload.get("lineage_events")
+            if not isinstance(events, list):
+                raise ValueError("invalid lineage event list")
+            for event in events:
+                if (not isinstance(event, dict)
+                        or not isinstance(event.get("stage"), str)
+                        or not isinstance(event.get("event"), str)
+                        or not isinstance(event.get("status"), str)
+                        or type(event.get("sequence")) is not int or event["sequence"] < 1
+                        or any(not isinstance(event.get(field, ""), str)
+                               for field in ("unit_id", "request_id", "reason"))
+                        or any(not isinstance(event.get(field, []), list)
+                               or any(not isinstance(value, str) for value in event.get(field, []))
+                               for field in ("topic_ids", "source_block_ids", "section_ids"))
+                        or (event.get("source_range") is not None
+                            and (not isinstance(event["source_range"], list)
+                                 or len(event["source_range"]) != 2
+                                 or any(type(value) is not int for value in event["source_range"])) )):
+                    raise ValueError("invalid lineage event")
+                # Rebuild from the strict, content-free fields only. This keeps
+                # checkpoint payloads from becoming a source/prompt side channel.
+                checkpoint.lineage_events.append({
+                    "sequence": event["sequence"],
+                    "stage": event["stage"],
+                    "event": event["event"],
+                    "status": event["status"],
+                    "unit_id": str(event.get("unit_id") or ""),
+                    "request_id": str(event.get("request_id") or ""),
+                    "topic_ids": [str(value) for value in event.get("topic_ids", ())],
+                    "source_range": event.get("source_range"),
+                    "source_block_ids": [str(value) for value in event.get("source_block_ids", ())],
+                    "section_ids": [str(value) for value in event.get("section_ids", ())],
+                    "reason": str(event.get("reason") or "")[:80],
+                })
         for field in ("completed", "splits"):
             items = payload.get(field)
             if not isinstance(items, list):
@@ -1939,12 +1985,26 @@ class SectionCheckpoint:
 
 
 class SectionGenerationError(StructuringError):
-    """An incomplete map can be resumed, but cannot be delivered as a booklet."""
+    """An incomplete map can be resumed, never delivered as a complete booklet.
+
+    ``partial_notes`` is a degraded diagnostic artifact containing only valid
+    completed sections. The checkpoint is the authoritative resume payload;
+    callers may retain the partial draft but must not claim complete coverage.
+    """
 
     def __init__(self, failures: tuple[FailedSection, ...], checkpoint: SectionCheckpoint) -> None:
         super().__init__("یک یا چند موضوع ساخته نشد؛ جزوهٔ ناقص به‌عنوان خروجی کامل تحویل داده نمی‌شود.")
         self.failures = failures
         self.checkpoint = checkpoint
+        completed = [checkpoint.completed[key] for key in sorted(checkpoint.completed)]
+        self.partial_notes = (
+            replace(
+                merge_structured_notes(completed),
+                quality_state=QUALITY_DEGRADED,
+                failed_sections=failures,
+            )
+            if completed else None
+        )
 
 
 CheckpointCallback = Callable[[SectionCheckpoint], Awaitable[None]]
@@ -1955,7 +2015,10 @@ _SECTION_LOCATOR_LINE = re.compile(
 )
 
 
-def _section_provenance(notes: StructuredNotes, source: SemanticSource, unit: SemanticUnit) -> StructuredNotes:
+def _section_provenance(
+    notes: StructuredNotes, source: SemanticSource, unit: SemanticUnit,
+    plan: ContentPlan | None = None,
+) -> StructuredNotes:
     # Bind to real blocks, even if an oversized page was split after its
     # locator line. Bracket delimiters are input syntax, not the stored label.
     refs = unit.source_range.block_ids
@@ -1966,40 +2029,38 @@ def _section_provenance(notes: StructuredNotes, source: SemanticSource, unit: Se
                       _SECTION_LOCATOR_LINE.findall(source.blocks_by_id[block_id].text))
     )
     allowed = tuple(locators)
-    return replace(notes, input_ranges=(unit.source_range,), sections=tuple(replace(
-        section, source_locators=allowed, topic_id=unit.topic_id, parent_topic_id=unit.parent_id,
-        section_id=f"{unit.topic_id}:{unit.source_range.start_offset}:{unit.source_range.end_offset}:{index}",
-        source_block_ids=refs,
-    ) for index, section in enumerate(notes.sections, 1)))
+    topics = {topic.id: topic for topic in plan.topics} if plan is not None else {}
+    covered = [topics[key] for key in unit.covered_topic_ids if key in topics]
+    sections: list[NoteSection] = []
+    for index, section in enumerate(notes.sections, 1):
+        selected = topics.get(unit.topic_id)
+        if covered:
+            heading = normalize_for_compare(section.heading)
+            exact_matches = [topic for topic in covered if normalize_for_compare(topic.title) == heading]
+            if len(exact_matches) == 1:
+                selected = exact_matches[0]
+            elif len(covered) == len(notes.sections):
+                # Packed generation requests are instructed to return one
+                # section per topic. Position is a deterministic fallback when
+                # headings are editorial variants rather than exact titles.
+                selected = covered[index - 1]
+        topic_id = selected.id if selected is not None else unit.topic_id
+        parent_id = selected.parent_id if selected is not None else unit.parent_id
+        sections.append(replace(
+            section, source_locators=allowed, topic_id=topic_id, parent_topic_id=parent_id,
+            section_id=f"{topic_id}:{unit.source_range.start_offset}:{unit.source_range.end_offset}:{index}",
+            source_block_ids=refs,
+        ))
+    return replace(notes, input_ranges=(unit.source_range,), sections=tuple(sections))
 
 
 _MAX_SHARED_TERMINOLOGY = 16
 
 
 def _chapter_for_topic(topic: PlannedTopic, plan: ContentPlan) -> dict[str, str] | None:
-    """Resolve the chapter (id + title) for ``topic`` from Global Outline or plan hierarchy."""
-    raw_outline = dict(plan.metadata).get("global_outline")
-    if raw_outline:
-        try:
-            artifact = json.loads(raw_outline)
-            outline = artifact.get("outline") if isinstance(artifact, dict) else None
-            chapters = outline.get("chapters") if isinstance(outline, dict) else None
-            if isinstance(chapters, list):
-                for chapter_idx, chapter in enumerate(chapters, 1):
-                    if not isinstance(chapter, dict):
-                        continue
-                    ch_title = str(chapter.get("title") or "").strip()
-                    ch_id = str(chapter.get("id") or f"ch{chapter_idx:02d}").strip()
-                    for item in chapter.get("topics") or ():
-                        if not isinstance(item, dict):
-                            continue
-                        if item.get("id") == topic.id or (
-                            ch_title and str(item.get("title") or "").strip() == topic.title
-                        ):
-                            if ch_title:
-                                return {"id": ch_id, "title": ch_title}
-        except (ValueError, TypeError, KeyError):
-            pass
+    """Resolve chapter identity directly from the canonical ContentPlan."""
+    if topic.chapter_id or topic.chapter_title:
+        return {"id": topic.chapter_id, "title": topic.chapter_title}
     by_id = {item.id: item for item in plan.topics}
     root = topic
     seen: set[str] = {root.id}
@@ -2151,7 +2212,6 @@ class SectionWriter:
         self.recoveries: list[SemanticRecovery] = []
         self.failures: list[FailedSection] = []
         self._binding: tuple[NormalizedDocument, ContentPlan] | None = None
-        self._outline_topics: list[tuple[tuple[tuple[int, int], ...], dict]] = []
         self._on_checkpoint = on_checkpoint
         self._checkpoint_lock = asyncio.Lock()
 
@@ -2166,28 +2226,6 @@ class SectionWriter:
     def bind(self, document: NormalizedDocument, plan: ContentPlan, units: Sequence[SemanticUnit] = ()) -> None:
         if self._binding is not None and self._binding[0] is document and self._binding[1] is plan:
             return
-        self._outline_topics = []
-        raw_outline = dict(plan.metadata).get("global_outline")
-        if raw_outline:
-            from .booklet.outline import validate_outline
-
-            artifact = json.loads(raw_outline)
-            entries = artifact["units"]
-            cursor = 0
-            ranges: dict[str, tuple[int, int]] = {}
-            for entry in entries:
-                start, end, identity = entry["start"], entry["end"], entry["id"]
-                if (type(start) is not int or type(end) is not int or start != cursor
-                        or not start < end <= len(document.text) or identity != f"u{start}-{end}"):
-                    raise ValueError("invalid outline source range")
-                ranges[identity] = (start, end)
-                cursor = end
-            if cursor != len(document.text):
-                raise ValueError("outline ranges do not cover source")
-            outline = validate_outline(artifact["outline"], tuple(ranges))
-            for chapter in outline["chapters"]:
-                for item in chapter["topics"]:
-                    self._outline_topics.append((tuple(ranges[ref] for ref in item["source_unit_ids"]), item))
         digest = hashlib.sha256(document.text.encode("utf-8", errors="surrogatepass"))
         digest.update(plan.to_json().encode("utf-8", errors="surrogatepass"))
         digest.update(section_writer_system_prompt().encode("utf-8"))
@@ -2214,13 +2252,32 @@ class SectionWriter:
                        unit.source_range.start_offset, unit.source_range.end_offset,
                        "FALLBACK" if recovered is not None else "FAILED", failure.error_type)
         if recovered is None:
+            if self.checkpoint is not None:
+                self.checkpoint.record_event(
+                    stage="generated_sections", event="section_generation_failed", status="failed",
+                    unit_id=unit.unit_id, topic_ids=unit.covered_topic_ids,
+                    source_range=(unit.source_range.start_offset, unit.source_range.end_offset),
+                    source_block_ids=unit.source_range.block_ids, reason=failure.error_type,
+                )
             raise SectionGenerationError((failure,), self.checkpoint) from exc
         if unit.title and recovered.sections and recovered.sections[0].heading.startswith("بخش "):
             recovered = replace(
                 recovered,
                 sections=(replace(recovered.sections[0], heading=unit.title), *recovered.sections[1:]),
             )
-        return _section_provenance(recovered, source, unit)
+        recovered = _section_provenance(
+            recovered, source, unit, plan=self._binding[1] if self._binding is not None else None,
+        )
+        if self.checkpoint is not None:
+            self.checkpoint.record_event(
+                stage="generated_sections", event="deterministic_fallback", status="recovered",
+                unit_id=unit.unit_id, topic_ids=unit.covered_topic_ids,
+                source_range=(unit.source_range.start_offset, unit.source_range.end_offset),
+                source_block_ids=unit.source_range.block_ids,
+                section_ids=tuple(section.section_id for section in recovered.sections),
+                reason=failure.error_type,
+            )
+        return recovered
 
     @staticmethod
     def topics_for_range(unit: SemanticUnit, plan: ContentPlan) -> tuple[PlannedTopic, ...]:
@@ -2259,14 +2316,6 @@ class SectionWriter:
                 packed_topics=packed_topics if len(packed_topics) > 1 else (),
                 source_body=body,
             )
-            outline_topics = [item for spans, item in self._outline_topics if any(
-                start < part.source_range.end_offset and part.source_range.start_offset < end
-                for start, end in spans
-            )]
-            if outline_topics:
-                metadata += "\nطرح کلی مرتبط (فقط ساختار؛ منبع اصلی ملاک است): " + json.dumps(
-                    outline_topics, ensure_ascii=False, separators=(",", ":"),
-                )
             # A packed body owns several topics, not just the first one. The
             # plural topic marker makes the writer produce one section per
             # topic; otherwise the model sees one label and silently drops the
@@ -2290,7 +2339,7 @@ class SectionWriter:
             # A caller-supplied/legacy piece implementation may raise before
             # handing off to the normal leaf failure handler.
             return self.failure(source, unit, exc)
-        return result if result.input_ranges else _section_provenance(result, source, unit)
+        return result if result.input_ranges else _section_provenance(result, source, unit, plan=plan)
 
 
 async def generate_section(
@@ -2359,9 +2408,29 @@ async def _structure_piece(
     key = _section_key(unit)
     checkpoint = writer.checkpoint if writer is not None else None
     if checkpoint is not None and key in checkpoint.completed:
-        return _section_provenance(checkpoint.completed[key], source, unit)
+        checkpoint.record_event(
+            stage="section_generation", event="checkpoint_reuse", status="reused",
+            unit_id=unit.unit_id, topic_ids=unit.covered_topic_ids,
+            source_range=(unit.source_range.start_offset, unit.source_range.end_offset),
+            source_block_ids=unit.source_range.block_ids,
+        )
+        return _section_provenance(
+            checkpoint.completed[key], source, unit,
+            plan=writer._binding[1] if writer is not None and writer._binding is not None else None,
+        )
     reason = checkpoint.split_reasons.get(key) if checkpoint is not None else None
     if reason is None:
+        request_id = ""
+
+        def record_failed_response(exc: Exception) -> None:
+            if checkpoint is not None and request_id:
+                checkpoint.record_event(
+                    stage="model_response", event="generation_response", status="failed",
+                    unit_id=unit.unit_id, request_id=request_id, topic_ids=unit.covered_topic_ids,
+                    source_range=(unit.source_range.start_offset, unit.source_range.end_offset),
+                    source_block_ids=unit.source_range.block_ids, reason=type(exc).__name__,
+                )
+
         try:
             validated_notes: StructuredNotes | None = None
 
@@ -2371,6 +2440,28 @@ async def _structure_piece(
 
             async with semaphore:
                 message = render(unit)
+                request_budget = build_chunk_budget(
+                    settings, system=system_prompt, user_metadata="",
+                    schema=_response_schema(settings), task="BOOKLET_GENERATION",
+                )
+                if not request_budget.fits_user_message(message):
+                    raise LLMContextOverflowError(
+                        "rendered booklet request exceeds the shared provider input budget"
+                    )
+                request_id = f"generation:{unit.unit_id}:{len(checkpoint.lineage_events) + 1}" if checkpoint is not None else ""
+                if checkpoint is not None:
+                    checkpoint.record_event(
+                        stage="chunks", event="generation_chunk", status="ready",
+                        unit_id=unit.unit_id, topic_ids=unit.covered_topic_ids,
+                        source_range=(unit.source_range.start_offset, unit.source_range.end_offset),
+                        source_block_ids=unit.source_range.block_ids,
+                    )
+                    checkpoint.record_event(
+                        stage="model_request", event="generation_request", status="started",
+                        unit_id=unit.unit_id, request_id=request_id, topic_ids=unit.covered_topic_ids,
+                        source_range=(unit.source_range.start_offset, unit.source_range.end_offset),
+                        source_block_ids=unit.source_range.block_ids,
+                    )
                 record_call("BOOKLET_GENERATION", system=system_prompt, user=message,
                             chars_per_token=settings.llm_token_estimation_chars_per_token)
                 payload = await complete_json(
@@ -2393,28 +2484,71 @@ async def _structure_piece(
                 if (clinical and any(
                         claim.risk == "high" for claim in prose_claim_evidence(source.body(unit), notes))):
                     raise NoteQualityError("دستور بالینی بدون شاهد در بخش.", reason="unsupported_claims")
+            provenanced_notes = _section_provenance(
+                notes, source, unit,
+                plan=writer._binding[1] if writer is not None and writer._binding is not None else None,
+            )
             if checkpoint is not None:
+                section_ids = tuple(section.section_id for section in provenanced_notes.sections)
+                checkpoint.record_event(
+                    stage="model_response", event="generation_response", status="validated",
+                    unit_id=unit.unit_id, request_id=request_id, topic_ids=unit.covered_topic_ids,
+                    source_range=(unit.source_range.start_offset, unit.source_range.end_offset),
+                    source_block_ids=unit.source_range.block_ids, section_ids=section_ids,
+                )
+                checkpoint.record_event(
+                    stage="generated_sections", event="section_generated", status="generated",
+                    unit_id=unit.unit_id, request_id=request_id, topic_ids=unit.covered_topic_ids,
+                    source_range=(unit.source_range.start_offset, unit.source_range.end_offset),
+                    source_block_ids=unit.source_range.block_ids, section_ids=section_ids,
+                )
                 checkpoint.completed[key] = notes
                 assert writer is not None
                 await writer.save_checkpoint()
-            return _section_provenance(notes, source, unit)
+            return provenanced_notes
         except (LLMContextOverflowError, LLMOutputBudgetError) as exc:
+            record_failed_response(exc)
             tentative = source.bisect(unit, overlap_chars=overlap_chars) if depth < MAX_CONTEXT_SPLITS else ()
             can_split = bool(tentative) and all(
                 is_usable_transcript(instructional_source_text(source.body(child)))
                 for child in tentative
             )
             if not can_split:
+                if checkpoint is not None:
+                    checkpoint.record_event(
+                        stage="section_generation", event="generation_failed", status="failed",
+                        unit_id=unit.unit_id, topic_ids=unit.covered_topic_ids,
+                        source_range=(unit.source_range.start_offset, unit.source_range.end_offset),
+                        source_block_ids=unit.source_range.block_ids, reason=type(exc).__name__,
+                    )
                 if writer is not None:
+                    if checkpoint is not None:
+                        await writer.save_checkpoint()
                     return writer.failure(source, unit, exc)
                 raise
             reason = "context_overflow" if isinstance(exc, LLMContextOverflowError) else "output_truncation"
             if checkpoint is not None:
+                checkpoint.record_event(
+                    stage="section_generation", event="generation_split", status="retried",
+                    unit_id=unit.unit_id, topic_ids=unit.covered_topic_ids,
+                    source_range=(unit.source_range.start_offset, unit.source_range.end_offset),
+                    source_block_ids=unit.source_range.block_ids, reason=reason,
+                )
                 checkpoint.split_reasons[key] = reason
                 assert writer is not None
                 await writer.save_checkpoint()
         except (LLMError, StructuringError) as exc:
+            record_failed_response(exc)
+            if checkpoint is not None:
+                checkpoint.record_event(
+                    stage="section_generation", event="generation_failed", status="failed",
+                    unit_id=unit.unit_id, topic_ids=unit.covered_topic_ids,
+                    source_range=(unit.source_range.start_offset, unit.source_range.end_offset),
+                    source_block_ids=unit.source_range.block_ids, reason=type(exc).__name__,
+                )
             if writer is not None:
+                if checkpoint is not None:
+                    await writer.save_checkpoint()
                 return writer.failure(source, unit, exc)
             raise
     children = source.bisect(unit, overlap_chars=overlap_chars)
@@ -2565,7 +2699,6 @@ async def _structure_booklet(
     on_stage: StageCallback | None = None,
     section_checkpoint: SectionCheckpoint | None = None,
     on_section_checkpoint: CheckpointCallback | None = None,
-    max_repair_rounds: int | None = None,
 ) -> StructuredNotes:
     """Map-reduce a prepared LLM document into one structured booklet.
 
@@ -2601,80 +2734,90 @@ async def _structure_booklet(
     base_system = section_writer_system_prompt()
     source_header = PRESENTATION_PROMPT.rstrip("\n") if presentation else ""
     source = SemanticSource(normalized)
-    plan = (section_checkpoint.plan if section_checkpoint is not None else None)
+    plan = section_checkpoint.plan if section_checkpoint is not None else None
     if plan is None:
-        plan = await asyncio.to_thread(plan_from_document, normalized)
-    if settings.note_llm_planner and "global_outline" not in dict(plan.metadata):
-        # The outline is generated before any section requests. A malformed or
-        # failed outline is not silently replaced with a different plan.
-        from .booklet.outline import generate_global_outline
-        from .booklet.planning import outline_to_plan
+        from .booklet.planning import build_content_plan
 
-        outline = await generate_global_outline(normalized, plan, settings, session)
-        artifact = {"outline": outline.outline, "units": [
-            {"id": f"u{unit.source_range.start_offset}-{unit.source_range.end_offset}",
-             "start": unit.source_range.start_offset, "end": unit.source_range.end_offset}
-            for unit in outline.units
-        ]}
-        outline_json = json.dumps(artifact, ensure_ascii=False, separators=(",", ":"))
-        # The Global Outline is the authoritative structural plan: derive the
-        # generation plan (topics, chapters, source ranges, dependencies,
-        # expected content, terminology, important details) from it so semantic
-        # units, section writing, verification and synthesis all follow the
-        # outline rather than the deterministic plan that only seeded it.
-        plan = outline_to_plan(outline.outline, outline.units, normalized, plan)
-        plan = replace(plan, metadata=(*plan.metadata, ("global_outline", outline_json))).validate(normalized)
+        plan = await build_content_plan(normalized, settings, session)
+    else:
+        # Resume data is a trust boundary: reject stale, conflicting or
+        # source-mismatched plans before any provider generation starts.
+        plan.validate(normalized)
+    if section_checkpoint is not None:
+        section_checkpoint.plan = plan
     schema = _response_schema(settings)
-    ratio = settings.llm_token_estimation_chars_per_token
-
-    def _effective_pack_target(max_chars: int) -> int:
-        configured = int(getattr(settings, "note_pack_target_chars", 0) or 0)
-        if configured <= 0:
-            return 0
-        requested_output = task_output_tokens(settings, "BOOKLET_GENERATION")
-        routes = note_routes(settings)
-        if routes:
-            min_output = min(
-                get_provider_profile(route.slug).clamp_output_tokens(route, requested_output, settings)
-                for route in routes
-            )
-        else:
-            min_output = requested_output
-        output_safe_chars = max(1, int(min_output * ratio * 0.65))
-        return max(1, min(configured, output_safe_chars, max_chars))
 
     def fit_plan(active_plan: ContentPlan) -> list[SemanticUnit]:
         topics = build_semantic_topics(normalized, active_plan)
-        longest = max((_section_prompt_metadata(topic, active_plan, n, strict=settings.note_strict_grounding)
-                       for n, topic in enumerate(active_plan.topics, 1)), key=len, default="")
-        pack_reserve = " " * 3200 if int(getattr(settings, "note_pack_target_chars", 0) or 0) > 0 and len(topics) > 1 else ""
-        metadata = build_chunk_message("", index=MAX_NOTE_CHUNKS, total=MAX_NOTE_CHUNKS,
-                                       context_block=longest + pack_reserve, topic=" " * 120, header=source_header)
-        # The single-part form can use a slightly different label.
-        body_budget = booklet_input_budget(settings, system=base_system, user_metadata=metadata + " " * 64,
-                                           schema=schema, task="BOOKLET_GENERATION")
-        if body_budget <= 0:
-            raise StructuringError("پنجرهٔ زمینهٔ مدل پس از کسر بودجهٔ پاسخ، فضایی برای محتوای منبع ندارد.")
-        provider_chars = max(1, int(body_budget * ratio))
-        max_chars = min(settings.note_chunk_chars, provider_chars) if settings.note_chunk_chars > 0 else provider_chars
-        pack_target = _effective_pack_target(max_chars)
-        unit_char_limit = min(max_chars, pack_target) if pack_target > 0 else max_chars
-
-        def fits_body(text: str) -> bool:
-            return len(text) <= unit_char_limit and estimate_tokens(text, chars_per_token=ratio) <= body_budget
-
-        fitted = source.fit(topics, fits_body, max_probe_chars=unit_char_limit)
-        chapter_map = (
-            chapter_map_for_plan(active_plan)
-            if "global_outline" in dict(active_plan.metadata)
-            else None
+        budget = build_chunk_budget(
+            settings, system=base_system, user_metadata="", schema=schema,
+            task="BOOKLET_GENERATION",
         )
+        if budget.input_tokens <= 0 or budget.chunk_char_ceiling <= 0:
+            raise StructuringError(
+                "پنجرهٔ زمینهٔ مدل پس از کسر دستور، قالب، سقف پاسخ و حاشیهٔ ایمنی، فضایی برای متن ورودی ندارد."
+            )
+        max_chars = budget.chunk_char_ceiling
+        pack_target = budget.pack_target_chars
+        logger.info("booklet chunk budget %s", budget.diagnostics())
+
+        def topics_for_range(start: int, end: int) -> tuple[PlannedTopic, ...]:
+            return tuple(topic for topic in active_plan.topics if any(
+                span.start_offset < end and start < span.end_offset
+                for span in topic.source_ranges
+            ))
+
+        def rendered_requests(text: str, topic_rows: Sequence[PlannedTopic]) -> tuple[str, ...]:
+            if not topic_rows:
+                return ()
+            part_topic = topic_rows[0]
+            position = active_plan.topics.index(part_topic) + 1
+            packed = topic_rows if len(topic_rows) > 1 else ()
+            metadata = _section_prompt_metadata(
+                part_topic, active_plan, position, strict=settings.note_strict_grounding,
+                packed_topics=packed, source_body=text,
+            )
+            covered_titles = tuple(topic.title for topic in topic_rows) if len(topic_rows) > 1 else ()
+            max_index = max(1, len(normalized.text))
+            multiple = build_chunk_message(
+                text, index=max_index, total=max_index, topic=part_topic.title,
+                topics=covered_titles, context_block=metadata, header=source_header,
+            )
+            single = build_chunk_message(
+                text, index=1, total=1, topics=covered_titles,
+                header=(source_header or SINGLE_CHUNK_HEADER) + "\\n" + metadata,
+            )
+            # The final number of chunks is not known until every range is fit.
+            # Validate both framing forms; the multi-part form reserves the
+            # largest possible index/total based on this source's character count.
+            return multiple, single
+
+        def fits_request(text: str, topic_rows: Sequence[PlannedTopic], char_limit: int) -> bool:
+            return len(text) <= char_limit and all(
+                budget.fits_user_message(message) for message in rendered_requests(text, topic_rows)
+            )
+
+        def fits_unit(unit: SemanticUnit, text: str) -> bool:
+            rows = topics_for_range(unit.source_range.start_offset, unit.source_range.end_offset)
+            return fits_request(text, rows, max_chars)
+
+        fitted = source.fit(
+            topics, lambda text: len(text) <= max_chars, fits_unit=fits_unit,
+            max_probe_chars=max_chars,
+        )
+        chapter_map = chapter_map_for_plan(active_plan)
+
+        def fits_packed(group: Sequence[SemanticUnit], text: str) -> bool:
+            start = group[0].source_range.start_offset
+            end = group[-1].source_range.end_offset
+            return fits_request(text, topics_for_range(start, end), pack_target)
+
         units = (
             pack_semantic_units(
                 source,
                 fitted,
                 target_chars=pack_target,
-                fits=fits_body,
+                fits_group=fits_packed,
                 chapter_by_topic=chapter_map,
             )
             if pack_target > 0 and len(fitted) > 1
@@ -2688,11 +2831,6 @@ async def _structure_booklet(
     units = await asyncio.to_thread(fit_plan, plan)
     if not units:
         raise StructuringError("متن ورودی خالی بود.")
-    if len(units) > 1 and (section_checkpoint is None or not section_checkpoint.fingerprint):
-        refined = await maybe_refine_plan(plan, normalized, settings, session)
-        if refined is not plan:
-            plan = refined
-            units = await asyncio.to_thread(fit_plan, plan)
     input_ranges = tuple(unit.source_range for unit in units)
     semaphore = _note_semaphore(settings, len(units))
     writer = SectionWriter(settings, session, mode=resolved_mode, semaphore=semaphore, checkpoint=section_checkpoint,
@@ -2729,13 +2867,19 @@ async def _structure_booklet(
         except SectionGenerationError:
             raise
         except Exception as exc:
-            logger.warning("section writer unexpected error topic=%s type=%s", unit.topic_id, type(exc).__name__)
+            if not is_recoverable_provider_failure(exc):
+                # Unknown bugs and cancellation must not be disguised as a
+                # source-only success. Successful siblings remain in the
+                # checkpoint for diagnosis/resume.
+                raise
+            logger.warning("section writer provider failure topic=%s type=%s", unit.topic_id, type(exc).__name__)
             return writer.failure(source, unit, exc)
 
     from .booklet.verification import verify_and_repair
 
-    async def finish_and_synthesize(draft: StructuredNotes, *, allow_repair: bool = True,
-                                    max_repair_rounds: int | None = None) -> StructuredNotes:
+    async def finish_and_synthesize(
+        draft: StructuredNotes, *, allow_repair: bool = True
+    ) -> StructuredNotes:
         await notify("validating")
 
         async def edit(baseline: StructuredNotes) -> StructuredNotes:
@@ -2757,13 +2901,9 @@ async def _structure_booklet(
             # that the compile can restore from its quoted source items.
             from .booklet.verification import verify_booklet
 
-            try:
-                report = await asyncio.to_thread(
-                    verify_booklet, draft, normalized, plan, strict=settings.note_strict_grounding,
-                )
-            except Exception as exc:  # noqa: BLE001 - compile is optional
-                logger.debug("compile preflight skipped reason=%s", type(exc).__name__)
-                return False
+            report = await asyncio.to_thread(
+                verify_booklet, draft, normalized, plan, strict=settings.note_strict_grounding,
+            )
             return any(issue.code in _COMPILE_EDIT_CODES for issue in report.issues)
 
         # Keep the deterministic merge as the baseline unless the compile is
@@ -2774,8 +2914,7 @@ async def _structure_booklet(
                     and compile_enabled and await needs_editorial_pass())
         verified = await verify_and_repair(with_provenance(draft), normalized, plan, writer,
                                            allow_repair=allow_repair and has_healthy,
-                                           before_verify=edit if can_edit else None,
-                                           max_repair_rounds=max_repair_rounds)
+                                           before_verify=edit if can_edit else None)
         return with_provenance(verified)
 
     if len(units) == 1:
@@ -2818,7 +2957,6 @@ async def structure_document(
     on_incomplete: IncompleteCallback | None = None,
     section_checkpoint: SectionCheckpoint | None = None,
     on_section_checkpoint: CheckpointCallback | None = None,
-    max_repair_rounds: int | None = None,
 ) -> StructuredNotes:
     """Produce a booklet, then report whether it is complete.
 
@@ -2827,7 +2965,7 @@ async def structure_document(
     ``on_incomplete`` reason without any source text in either grounding mode.
     """
     normalized = document if isinstance(document, NormalizedDocument) else (
-        _normalized_presentation(document) if presentation
+        normalize_presentation_document(document) if presentation
         else NormalizedDocument.from_source_text(document, source_type="txt")
     )
     telemetry = current_telemetry()
@@ -2843,7 +2981,7 @@ async def structure_document(
             normalized, settings, session,
             mode=mode, presentation=presentation, on_merged=on_merged,
             source_locators=source_locators, on_stage=on_stage, section_checkpoint=section_checkpoint,
-            on_section_checkpoint=on_section_checkpoint, max_repair_rounds=max_repair_rounds,
+            on_section_checkpoint=on_section_checkpoint,
         )
         notes = ensure_structured_booklet(notes, normalized.text)
         telemetry.record_result(notes)
@@ -3077,7 +3215,7 @@ def split_presentation_document(text: str, max_chars: int) -> list[str]:
     return [text for text, _body in _presentation_pieces(text, max_chars)]
 
 
-def _normalized_presentation(text: str) -> NormalizedDocument:
+def normalize_presentation_document(text: str) -> NormalizedDocument:
     headings = list(_PRESENTATION_BLOCK_RE.finditer(text))
     starts = sorted({0, *(match.start() for match in headings), len(text)})
     blocks = []
@@ -3103,7 +3241,6 @@ async def structure_transcript(
     on_incomplete: IncompleteCallback | None = None,
     section_checkpoint: SectionCheckpoint | None = None,
     on_section_checkpoint: CheckpointCallback | None = None,
-    max_repair_rounds: int | None = None,
 ) -> StructuredNotes:
     """Transcript text (the cleaned LLM document) → structured notes."""
     return await structure_document(
@@ -3112,7 +3249,6 @@ async def structure_transcript(
         settings, session, mode=mode, presentation=False,
         on_merged=on_merged, on_stage=on_stage, on_incomplete=on_incomplete,
         section_checkpoint=section_checkpoint, on_section_checkpoint=on_section_checkpoint,
-        max_repair_rounds=max_repair_rounds,
     )
 
 
@@ -3129,7 +3265,6 @@ async def structure_presentation(
     on_incomplete: IncompleteCallback | None = None,
     section_checkpoint: SectionCheckpoint | None = None,
     on_section_checkpoint: CheckpointCallback | None = None,
-    max_repair_rounds: int | None = None,
 ) -> StructuredNotes:
     """Slide outline + narration transcript → structured notes."""
     resolved_document = (
@@ -3147,5 +3282,4 @@ async def structure_presentation(
         on_stage=on_stage,
         on_incomplete=on_incomplete, section_checkpoint=section_checkpoint,
         on_section_checkpoint=on_section_checkpoint,
-        max_repair_rounds=max_repair_rounds,
     )

@@ -68,17 +68,6 @@ NOTE_PROVIDER_LABELS = {
 #: API documents it, so asking for it elsewhere would be an unsupported
 #: parameter.
 NOTE_JSON_OBJECT_PROVIDERS = frozenset({"openrouter", "avalai"})
-#: Provider hostnames, so a deployment that configures the v2-era
-#: ``NOTE_PROVIDER``/``NOTE_BASE_URL`` slot with a documented provider host
-#: keeps that provider's place in the priority order (and never becomes a
-#: duplicate leg). Google AI Studio's native REST host is
-#: ``generativelanguage.googleapis.com``.
-NOTE_HOST_PROVIDERS = (
-    ("openrouter.ai", "openrouter"),
-    ("generativelanguage.googleapis.com", "gemini"),
-    ("avalai.ir", "avalai"),
-)
-
 #: Documented API defaults per provider. Each default pins one active model
 #: whose endpoint limits and wire contract are explicitly registered in
 #: :mod:`gamas_bot.llm_profiles` (overridable via environment variables).
@@ -141,15 +130,11 @@ DEFAULT_NOTE_PACK_TARGET_CHARS = 20000
 #: and stays within OpenRouter (131,072) and AvalAI (393,216) caps so packed
 #: multi-topic responses do not hit ``finish_reason=length``.
 DEFAULT_NOTE_MAX_OUTPUT_TOKENS = 65536
-#: Maximum number of verify/repair iterations the booklet pipeline may run when
-#: residual coverage/factual gaps remain after the first pass. Bounded by
-#: ``MAX_REPAIR_ROUNDS`` in ``booklet.repair`` (hard safety limit).
-#:
-#: The default is ``1``: one verify/repair/verify cycle, i.e. the historical
-#: single-pass behaviour, where the repair pass already visits *every*
-#: actionable node. Raise the value to let the pipeline re-verify and repair
-#: again while residual gaps remain (each extra round costs provider calls).
-DEFAULT_NOTE_MAX_REPAIR_ROUNDS = 1
+#: Maximum repair requests per booklet. The effective budget is further
+#: bounded by booklet size (one request per two sections/topics, rounded up).
+#: The hard environment parser ceiling is eight; zero disables provider repairs.
+DEFAULT_NOTE_REPAIR_BUDGET = 4
+MAX_NOTE_REPAIR_BUDGET = 8
 #: Wall-clock deadline of one note request, in seconds. A hung provider must
 #: not inherit the STT job's multi-hour read timeout — but the deadline must
 #: still be long enough for a packed request's output to be produced by a slow
@@ -258,13 +243,10 @@ DEFAULT_OFFICE_JOB_CONCURRENCY = 2
 #: * ``NOTE_CONCURRENCY`` — the map phase never starts more requests than there
 #:   are chunks (capped at 8); 3 keeps per-job request bursts modest on shared hosts.
 #: * ``NOTE_TTFB_TIMEOUT_SECONDS`` — a route that has not produced a first byte
-#:   within 60 s is treated as hung and the chain fails over, instead of waiting
-#:   out the whole request timeout.
-#: * ``NOTE_HEDGE_AFTER_SECONDS`` — compatibility knob only. Dispatch never
-#:   hedges, even when a stale deployment sets it nonzero, to avoid duplicates.
+#:   within 60 s is treated as an ambiguous outcome: dispatch stops rather than
+#:   starting a duplicate completion on another route.
 DEFAULT_NOTE_CONCURRENCY = 3
 DEFAULT_NOTE_TTFB_TIMEOUT_SECONDS = 60.0
-DEFAULT_NOTE_HEDGE_AFTER_SECONDS = 0.0
 
 #: Per-provider direct-upload ceilings (bytes). A file larger than a
 #: provider's ceiling is routed to the next configured provider instead of
@@ -572,10 +554,6 @@ class Settings:
 
     # --- Note generation ----------------------------------------------------
     note_providers: tuple[str, ...]
-    note_provider: str
-    note_api_key: str
-    note_api_base_url: str
-    note_model: str
     openrouter_api_key: str
     openrouter_base_url: str
     openrouter_model: str
@@ -744,7 +722,6 @@ class Settings:
     llm_connector_keepalive: int = 300
     llm_prewarm: bool = True
     note_ttfb_timeout: float = DEFAULT_NOTE_TTFB_TIMEOUT_SECONDS
-    note_hedge_after: float = DEFAULT_NOTE_HEDGE_AFTER_SECONDS
     note_pack_target_chars: int = DEFAULT_NOTE_PACK_TARGET_CHARS
     office_ai_concurrency: int = 3
     # Deployment ceilings, not claims about undocumented model capabilities.
@@ -753,16 +730,12 @@ class Settings:
     note_capacity_safety_tokens: int = 512
     note_compile_max_output_tokens: int = 0
     note_repair_max_output_tokens: int = 0
-    note_llm_planner: bool = True
     #: Allow bounded, source-grounded repairs for coverage findings in direct mode.
     #: The quality gate and repair-attempt limit still control whether calls run.
     note_completeness_fill: bool = True
-    #: -1 visits every identified node once; 0 disables repair; a positive
-    #: value limits the total number of node-repair requests per booklet.
-    note_max_repair_attempts: int = -1
-    #: Maximum verify/repair iterations per booklet (see DEFAULT_NOTE_MAX_REPAIR_ROUNDS).
-    #: Bounded by the hard MAX_REPAIR_ROUNDS cap in booklet.repair.
-    note_max_repair_rounds: int = DEFAULT_NOTE_MAX_REPAIR_ROUNDS
+    #: Authoritative hard ceiling for all BOOKLET_REPAIR requests per booklet.
+    #: Effective allowance is min(this value, ceil(max(sections, topics) / 2)).
+    note_repair_budget: int = DEFAULT_NOTE_REPAIR_BUDGET
     #: Construct a local source-preserving StructuredNotes artifact when every
     #: eligible LLM route for a chunk (or the sole chunk) has failed.
     note_enable_deterministic_fallback: bool = True
@@ -909,34 +882,6 @@ def normalize_note_base_url(base_url: str | None, slug: str = "") -> str:
     return urlunsplit((parsed.scheme, parsed.netloc, path, parsed.query, parsed.fragment))
 
 
-def classify_note_provider(slug: str, base_url: str) -> str:
-    """The provider a configured slot really points at.
-
-    A v2-era deployment configures a single slot through
-    ``NOTE_PROVIDER``/``NOTE_BASE_URL``; recognising a documented provider host
-    keeps that deployment in its priority place (an AvalAI base URL stays the
-    AvalAI leg of the chain) instead of turning it into an unknown gateway that
-    would be rejected — or tried twice. Google AI Studio's OpenAI compatibility
-    layer (``/v1beta/openai``) is *not* an eligible route, so it keeps the
-    deliberately unapproved ``openai_compatible`` marker (ignored by
-    ``from_env``) while its native ``/v1beta`` endpoint is classified
-    as ``gemini``.
-    """
-    parsed = urlsplit(base_url)
-    host = (parsed.hostname or "").lower()
-    if not host:
-        return slug
-    path = (parsed.path or "").rstrip("/").lower()
-    if host == "generativelanguage.googleapis.com" and (
-        path.endswith("/openai") or "/openai/" in path
-    ):
-        return "openai_compatible"
-    for suffix, provider in NOTE_HOST_PROVIDERS:
-        if host == suffix or host.endswith("." + suffix):
-            return provider
-    return slug
-
-
 def _parse_note_providers(raw: str) -> tuple[str, ...]:
     """Parse the note failover order: approved slugs, de-duplicated, order kept.
 
@@ -951,7 +896,7 @@ def _parse_note_providers(raw: str) -> tuple[str, ...]:
             continue
         if slug not in APPROVED_LLM_PROVIDERS:
             logger.warning(
-                "Legacy/unknown LLM provider in NOTE_PROVIDERS ignored; approved providers: %s",
+                "Unsupported LLM provider in NOTE_PROVIDERS ignored; approved providers: %s",
                 ",".join(NOTE_PROVIDER_SLUGS),
             )
             continue
@@ -960,22 +905,12 @@ def _parse_note_providers(raw: str) -> tuple[str, ...]:
     return tuple(order)
 
 
-def _legacy_note_configured(settings: Settings) -> bool:
-    """True when the v2-era ``NOTE_*`` slot holds an explicit configuration."""
-    return bool(settings.note_api_key or settings.note_api_base_url)
-
-
 def note_slot_credentials(settings: Settings, slug: str) -> tuple[str, str, str]:
     """``(api_key, base_url, model)`` configured for one approved provider slot.
 
-    A credential belongs to exactly one provider: ``OPENROUTER_API_KEY``,
-    ``GEMINI_API_KEY`` and ``AVALAI_API_KEY`` to theirs, and the v2-era
-    ``NOTE_API_KEY``/``NOTE_BASE_URL``/``NOTE_MODEL`` trio to the slot
-    ``NOTE_PROVIDER`` names (a ``NOTE_BASE_URL`` pointing at a documented
-    provider host is classified as that provider, see
-    :func:`classify_note_provider`). Sharing one key between two providers would
-    send it to a service that never issued it, so a slot with no credential of
-    its own is simply not attempted.
+    Each provider uses only its dedicated credential and model/base settings.
+    Missing credentials make a route ineligible; keys are never shared between
+    providers.
     """
     if slug == "openrouter":
         key = settings.openrouter_api_key
@@ -988,30 +923,14 @@ def note_slot_credentials(settings: Settings, slug: str) -> tuple[str, str, str]
         base, model = settings.avalai_base_url, settings.avalai_model
     else:  # not an approved provider: no credential can ever be resolved
         return "", "", ""
-    if slug == settings.note_provider and _legacy_note_configured(settings):
-        key = settings.note_api_key or key
-        base = settings.note_api_base_url or base
-        model = settings.note_model or model
     return _normalize_api_key(key), normalize_note_base_url(base, slug), model.strip()
 
 
 def note_route_order(settings: Settings) -> tuple[str, ...]:
-    """The configured eligible order, with OpenRouter always last.
-
-    ``NOTE_PROVIDERS`` is the policy (default ``avalai,gemini,openrouter``;
-    uncredentialed slugs are skipped). A configured ``NOTE_PROVIDER`` slot (the
-    v2 spelling, still honoured) keeps its place when it is already a member of
-    that chain and is otherwise appended as one further explicitly configured
-    provider — but only when it is an approved provider: the allowlist filters
-    everything. Nothing is inferred at runtime, so the order survives restarts
-    and is testable from the environment alone.
-    """
+    """The configured eligible order, with OpenRouter always last."""
     order = list(dict.fromkeys(
         slug for slug in settings.note_providers if slug in APPROVED_LLM_PROVIDERS
     ))
-    legacy = settings.note_provider if _legacy_note_configured(settings) else ""
-    if legacy and legacy not in order and legacy in APPROVED_LLM_PROVIDERS:
-        order.append(legacy)
     return tuple(slug for slug in order if slug != "openrouter") + (
         ("openrouter",) if "openrouter" in order else ()
     )
@@ -1096,26 +1015,6 @@ def avalai_main_api_problem(base_url: str) -> str | None:
     return None
 
 
-def note_route_diagnostics(settings: Settings) -> list[str]:
-    """Problems in *partly* configured note providers.
-
-    A provider with no credentials in this deployment is not a problem: that is
-    what an ordered failover chain looks like. A listed provider that has a
-    credential but no model is, because a request could never be built for it.
-    """
-    problems: list[str] = []
-    for slug in note_route_order(settings):
-        if NOTE_REQUEST_STYLE.get(slug) is None or _note_route(settings, slug) is not None:
-            continue
-        key, _base, model = note_slot_credentials(settings, slug)
-        if key and not model:
-            problems.append(
-                f"NOTE_MODEL must be set for the {NOTE_PROVIDER_LABELS[slug]} note "
-                "provider (a credential is configured but no model name is)."
-            )
-    return problems
-
-
 def note_route_summary(settings: Settings) -> list[str]:
     """Credential-free lines describing the *effective* note configuration.
 
@@ -1129,8 +1028,6 @@ def note_route_summary(settings: Settings) -> list[str]:
     lines = [
         f"Provider order: {', '.join(route.slug for route in routes) or '(none)'}",
         f"Declared NOTE_PROVIDERS: {', '.join(settings.note_providers) or '(none)'}",
-        "Legacy NOTE_PROVIDER slot: "
-        + (settings.note_provider if _legacy_note_configured(settings) else "(not configured)"),
         f"Structured output: {'enabled' if settings.note_structured_output else 'disabled'}",
         f"Reasoning effort: {settings.note_reasoning_effort or '(provider default)'}",
         f"Maximum output tokens: {settings.note_max_output_tokens}",
@@ -1181,7 +1078,8 @@ _LEGACY_LLM_ENV_VARS = (
     "CEREBRAS_API_KEY", "CEREBRAS_BASE_URL", "CEREBRAS_MODEL",
     "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL",
     "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL",
-    "NOTE_GEMINI_THINKING_BUDGET",
+    "NOTE_PROVIDER", "NOTE_API_KEY", "NOTE_BASE_URL", "NOTE_MODEL",
+    "NOTE_GEMINI_THINKING_BUDGET", "NOTE_HEDGE_AFTER_SECONDS",
 )
 
 
@@ -1216,45 +1114,6 @@ def from_env(env_file: str | None = None) -> Settings:
         if _diarization_alias
         else _env_bool("STT_DIARIZE", True)
     )
-    explicit_note_provider = _env("NOTE_PROVIDER").lower()
-    note_api_base_url = _env("NOTE_BASE_URL").rstrip("/")
-    # The v2-era single slot (``NOTE_PROVIDER``/``NOTE_API_KEY``/``NOTE_BASE_URL``)
-    # is still honoured, and it is classified by host: a deployment that points
-    # that slot at a documented provider keeps that provider's place in the
-    # priority order instead of becoming a generic gateway. A Gemini-only
-    # environment still selects Gemini, exactly as before.
-    # Preserve the old Gemini-only alias only when no explicit chain or other
-    # provider key exists. Never infer a legacy slot outside NOTE_PROVIDERS.
-    gemini_only = bool(
-        _env("GEMINI_API_KEY")
-        and "NOTE_PROVIDERS" not in os.environ
-        and not _env("AVALAI_API_KEY")
-        and not _env("NOTE_API_KEY")
-        and not note_api_base_url
-        and not _env("OPENROUTER_API_KEY")
-    )
-    legacy_slug = explicit_note_provider or (
-        "gemini" if gemini_only else "openai_compatible"
-    )
-    note_provider = classify_note_provider(legacy_slug, note_api_base_url)
-    note_api_key = _normalize_api_key(
-        _env("NOTE_API_KEY") or (_env("GEMINI_API_KEY") if legacy_slug == "gemini" else "")
-    )
-    note_model = ""
-    if note_provider not in APPROVED_LLM_PROVIDERS:
-        if explicit_note_provider or note_api_base_url or note_api_key:
-            logger.warning(
-                "Unsupported NOTE_PROVIDER/NOTE_BASE_URL/NOTE_API_KEY configuration ignored; "
-                "configure only Gemini, AvalAI or OpenRouter"
-            )
-        # Never retain an unapproved legacy credential/base, nor lend it to an
-        # approved provider. Dedicated provider keys remain independent.
-        note_provider, note_api_key, note_api_base_url, note_model = "", "", "", ""
-    else:
-        note_api_base_url = normalize_note_base_url(note_api_base_url, note_provider)
-        note_model = _env(
-            "NOTE_MODEL", _env(f"{note_provider.upper()}_MODEL", DEFAULT_NOTE_MODELS[note_provider])
-        )
     plan_values = {
         attribute: _plan_value(name, default)
         for name, attribute, default in PLAN_ENV_FIELDS
@@ -1384,10 +1243,6 @@ def from_env(env_file: str | None = None) -> Settings:
             "MAX_STT_RESPONSE_BYTES", 64 * 1024 * 1024, minimum=1024 * 1024
         ),
         note_providers=_parse_note_providers(raw_note_providers),
-        note_provider=note_provider,
-        note_api_key=note_api_key,
-        note_api_base_url=note_api_base_url,
-        note_model=note_model,
         openrouter_api_key=_normalize_api_key(_env("OPENROUTER_API_KEY")),
         openrouter_base_url=normalize_note_base_url(
             _env("OPENROUTER_BASE_URL", DEFAULT_OPENROUTER_BASE_URL), "openrouter"
@@ -1435,7 +1290,6 @@ def from_env(env_file: str | None = None) -> Settings:
         note_capacity_safety_tokens=_env_int("NOTE_CAPACITY_SAFETY_TOKENS", 512, minimum=0),
         note_compile_max_output_tokens=_env_int("NOTE_COMPILE_MAX_OUTPUT_TOKENS", 0, minimum=0),
         note_repair_max_output_tokens=_env_int("NOTE_REPAIR_MAX_OUTPUT_TOKENS", 0, minimum=0),
-        note_llm_planner=_env_bool("NOTE_LLM_PLANNER", True),
         note_compile_max_chars=_env_int(
             "NOTE_COMPILE_MAX_CHARS", 0, minimum=0, maximum=2_000_000
         ),
@@ -1446,11 +1300,9 @@ def from_env(env_file: str | None = None) -> Settings:
         note_structured_output=_env_bool("NOTE_STRUCTURED_OUTPUT", True),
         note_progressive_booklet=_env_bool("NOTE_PROGRESSIVE_BOOKLET", False),
         note_completeness_fill=_env_bool("NOTE_COMPLETENESS_FILL", True),
-        note_max_repair_attempts=_env_int(
-            "NOTE_MAX_REPAIR_ATTEMPTS", -1, minimum=-1, maximum=10000
-        ),
-        note_max_repair_rounds=_env_int(
-            "NOTE_MAX_REPAIR_ROUNDS", DEFAULT_NOTE_MAX_REPAIR_ROUNDS, minimum=1, maximum=64
+        note_repair_budget=_env_int(
+            "NOTE_REPAIR_BUDGET", DEFAULT_NOTE_REPAIR_BUDGET,
+            minimum=0, maximum=MAX_NOTE_REPAIR_BUDGET,
         ),
         note_enable_deterministic_fallback=_env_bool(
             "NOTE_ENABLE_DETERMINISTIC_FALLBACK", True
@@ -1511,12 +1363,6 @@ def from_env(env_file: str | None = None) -> Settings:
         note_ttfb_timeout=_env_float(
             "NOTE_TTFB_TIMEOUT_SECONDS",
             DEFAULT_NOTE_TTFB_TIMEOUT_SECONDS,
-            minimum=0.0,
-            maximum=3600.0,
-        ),
-        note_hedge_after=_env_float(
-            "NOTE_HEDGE_AFTER_SECONDS",
-            DEFAULT_NOTE_HEDGE_AFTER_SECONDS,
             minimum=0.0,
             maximum=3600.0,
         ),
@@ -1826,25 +1672,15 @@ def _check_stt_settings(settings: Settings) -> list[ConfigDiagnostic]:
 
 def _check_note_settings(settings: Settings) -> list[ConfigDiagnostic]:
     items: list[ConfigDiagnostic] = []
-    if settings.note_provider not in NOTE_PROVIDER_SLUGS and _legacy_note_configured(settings):
-        items.append(
-            ConfigDiagnostic(
-                f"NOTE_PROVIDER must be one of: {', '.join(NOTE_PROVIDER_SLUGS)} "
-                f"(got {settings.note_provider!r})."
-            )
-        )
     if not settings.note_configured:
         items.append(
             ConfigDiagnostic(
-                "Note generation is not configured (NOTE_PROVIDERS / NOTE_API_KEY / "
-                "GEMINI_API_KEY / AVALAI_API_KEY / OPENROUTER_API_KEY); "
+                "Note generation is not configured (NOTE_PROVIDERS / GEMINI_API_KEY / "
+                "AVALAI_API_KEY / OPENROUTER_API_KEY); "
                 "the bot will deliver raw transcripts only.",
                 advisory=True,
             )
         )
-    for diag in note_route_diagnostics(settings):
-        items.append(ConfigDiagnostic(diag))
-
     configured_routes = note_routes(settings)
     for route in configured_routes:
         if route.slug != "avalai":

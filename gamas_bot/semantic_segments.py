@@ -1,7 +1,6 @@
 """Events and exact source intervals for topic-first booklet mapping."""
 from __future__ import annotations
 
-import json
 import re
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Mapping, Sequence
@@ -25,6 +24,14 @@ class SemanticUnit:
     packed_titles: tuple[str, ...] = ()
 
     @property
+    def unit_id(self) -> str:
+        """Stable identity for this exact topic/range, including fitted chunks."""
+        return (
+            f"semantic:{self.topic_id}:{self.source_range.start_offset}-"
+            f"{self.source_range.end_offset}"
+        )
+
+    @property
     def covered_topic_ids(self) -> tuple[str, ...]:
         return self.packed_topic_ids or (self.topic_id,)
 
@@ -34,40 +41,12 @@ class SemanticUnit:
 
 
 def chapter_map_for_plan(plan: ContentPlan) -> dict[str, str]:
-    """Map each planned topic ID to its chapter ID from Global Outline or plan hierarchy.
-
-    Handles malformed or incomplete ``global_outline`` metadata safely by
-    falling back to each topic's root ``parent_id`` (or its own ``topic.id``).
-    """
+    """Map planned topic IDs to their chapter, using only the canonical plan."""
     result: dict[str, str] = {}
-    raw_outline = dict(plan.metadata).get("global_outline")
-    if raw_outline:
-        try:
-            artifact = json.loads(raw_outline)
-            outline = artifact.get("outline") if isinstance(artifact, dict) else None
-            chapters = outline.get("chapters") if isinstance(outline, dict) else None
-            if isinstance(chapters, list):
-                by_title = {topic.title: topic.id for topic in plan.topics if topic.title}
-                for ch_idx, chapter in enumerate(chapters, 1):
-                    if not isinstance(chapter, dict):
-                        continue
-                    ch_id = str(chapter.get("id") or f"ch{ch_idx:02d}").strip()
-                    for item in chapter.get("topics") or ():
-                        if not isinstance(item, dict):
-                            continue
-                        tid = item.get("id")
-                        if isinstance(tid, str) and tid:
-                            result[tid] = ch_id
-                        else:
-                            title = str(item.get("title") or "").strip()
-                            if title and title in by_title:
-                                result[by_title[title]] = ch_id
-        except (ValueError, TypeError, KeyError):
-            result.clear()
-
     by_id = {topic.id: topic for topic in plan.topics}
     for topic in plan.topics:
-        if topic.id in result:
+        if topic.chapter_id:
+            result[topic.id] = topic.chapter_id
             continue
         root = topic
         seen: set[str] = {root.id}
@@ -84,6 +63,7 @@ def pack_semantic_units(
     *,
     target_chars: int,
     fits: Callable[[str], bool] | None = None,
+    fits_group: Callable[[Sequence[SemanticUnit], str], bool] | None = None,
     chapter_by_topic: Mapping[str, str] | None = None,
 ) -> list[SemanticUnit]:
     """Pack consecutive small units in source order up to ``target_chars``.
@@ -138,7 +118,16 @@ def pack_semantic_units(
             chapter_by_topic is None
             or chapter_by_topic.get(group[0].topic_id) == chapter_by_topic.get(unit.topic_id)
         )
-        if contiguous and within_target and same_chapter and (fits is None or fits(source.text[start:end])):
+        group_fits = False
+        if contiguous and within_target and same_chapter:
+            candidate_group = [*group, unit]
+            candidate_text = source.text[start:end]
+            group_fits = (
+                fits_group(candidate_group, candidate_text)
+                if fits_group is not None
+                else fits is None or fits(candidate_text)
+            )
+        if group_fits:
             group.append(unit)
         else:
             packed.append(flush(group))
@@ -305,19 +294,36 @@ class SemanticSource:
     def fit(
         self, units: Sequence[SemanticUnit], fits: Callable[[str], bool], *,
         overlap_chars: int = 0, max_probe_chars: int | None = None,
+        fits_unit: Callable[[SemanticUnit, str], bool] | None = None,
     ) -> list[SemanticUnit]:
-        """Keep fitting topics intact; partition only oversized ones."""
+        """Keep fitting topics intact; partition only oversized owned ranges.
+
+        ``fits_unit`` lets request builders account for topic metadata that
+        changes with the exact range. The one-argument ``fits`` contract remains
+        available for simple source-only callers.
+        """
         result: list[SemanticUnit] = []
+
+        def accepts(unit: SemanticUnit, start: int, end: int) -> bool:
+            candidate = (
+                unit if start == unit.source_range.start_offset and end == unit.source_range.end_offset
+                else self.subunit(unit, start, end, overlap_chars)
+            )
+            text = self.text[start:end]
+            return fits_unit(candidate, text) if fits_unit is not None else fits(text)
+
         for unit in units:
             start, end = unit.source_range.start_offset, unit.source_range.end_offset
             while start < end:
-                if (max_probe_chars is None or end - start <= max_probe_chars) and fits(self.text[start:end]):
-                    result.append(unit if start == unit.source_range.start_offset else self.subunit(unit, start, end, overlap_chars))
+                if ((max_probe_chars is None or end - start <= max_probe_chars)
+                        and accepts(unit, start, end)):
+                    result.append(unit if start == unit.source_range.start_offset else
+                                  self.subunit(unit, start, end, overlap_chars))
                     break
                 lo, hi = start, min(end, start + max_probe_chars + 1) if max_probe_chars is not None else end
                 while hi - lo > 1:
                     middle = (lo + hi) // 2
-                    if fits(self.text[start:middle]):
+                    if accepts(unit, start, middle):
                         lo = middle
                     else:
                         hi = middle

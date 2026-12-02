@@ -28,9 +28,8 @@ from gamas_bot.booklet.coverage import (
     notes_ranges,
 )
 from gamas_bot.booklet.limits import LIMIT_CLASSES, classify_limit
-from gamas_bot.booklet.outline import build_coverage_map, build_outline_plan
 from gamas_bot.booklet.repair import require_full_coverage
-from gamas_bot.booklet.verification import diagnose
+from gamas_bot.booklet.verification import VerificationReport, diagnose
 from gamas_bot.document_model import ContentPlan, NormalizedDocument, plan_from_document
 from tests.support import make_settings
 
@@ -48,11 +47,34 @@ def _source(paragraphs: int = 4, *, body: str = "") -> str:
 
 
 def _generation_provider(calls: list[str] | None = None):
-    """A provider that answers every generation request with one section."""
+    """Deterministic provider for outline planning and section generation."""
+
+    import json
+
+    def outline_for(user: str):
+        data = json.loads(user)
+        if "source_units" in data:
+            refs = [unit["id"] for unit in data["source_units"]]
+        else:
+            refs = [
+                ref for outline in data["local_outlines"]
+                for chapter in outline["chapters"]
+                for topic in chapter["topics"]
+                for ref in topic["source_unit_ids"]
+            ]
+        groups = [refs[index:index + 2] for index in range(0, len(refs), 2)]
+        return {"title": "جزوهٔ آزمایشی", "chapters": [{"id": "c1", "title": "فصل آزمایشی", "topics": [
+            {"id": f"t{i}", "title": f"موضوع {i}", "description": f"محتوای منبع {i}",
+             "source_unit_ids": group, "required_dimensions": [], "key_terms": [],
+             "important_numbers": [], "dependencies": []}
+            for i, group in enumerate(groups)
+        ]}]}
 
     async def provider(_session, _settings, *, task, user, **_kwargs):
         if calls is not None:
             calls.append(task)
+        if task == "BOOKLET_PLAN":
+            return outline_for(user)
         if task == "BOOKLET_GENERATION":
             return {
                 "title": "جزوهٔ آزمایشی",
@@ -71,7 +93,17 @@ def _generation_provider(calls: list[str] | None = None):
 
 
 def _run(document: NormalizedDocument, settings, provider):
-    with patch.object(n, "complete_json", provider):
+    # Planning and generation deliberately have separate module-level seams.
+    # Keep planning valid even in tests whose generation provider deliberately
+    # fails; neither stage may route through a real provider client.
+    planner = _generation_provider()
+
+    async def generation_provider(session, current_settings, *, task, user, **kwargs):
+        if task == "BOOKLET_PLAN":
+            return await planner(session, current_settings, task=task, user=user, **kwargs)
+        return await provider(session, current_settings, task=task, user=user, **kwargs)
+
+    with patch("gamas_bot.booklet.outline.complete_json", planner), patch.object(n, "complete_json", generation_provider):
         return asyncio.run(n.structure_document(document, settings, object()))
 
 
@@ -140,82 +172,18 @@ class TestCoverageInvariant:
 
 
 # ---------------------------------------------------------------------------
-# 2. The Global Outline and the Coverage Map
+# 2. Coverage is projected from the one canonical ContentPlan
 # ---------------------------------------------------------------------------
 
 
-class TestOutlineCoverageMap:
-    def _outline(self):
-        return {
-            "title": "طرح کلی",
-            "chapters": [
-                {
-                    "id": "c1",
-                    "title": "فصل اول",
-                    "topics": [
-                        {
-                            "id": "t1",
-                            "title": "موضوع یک",
-                            "description": "توضیح موضوع یک",
-                            "source_unit_ids": ["u0-50"],
-                            "required_dimensions": [],
-                            "key_terms": ["واژه"],
-                            "important_numbers": [],
-                            "dependencies": [],
-                        },
-                        {
-                            "id": "t2",
-                            "title": "موضوع دو",
-                            "description": "توضیح موضوع دو",
-                            "source_unit_ids": ["u50-100"],
-                            "required_dimensions": [],
-                            "key_terms": [],
-                            "important_numbers": [],
-                            "dependencies": ["t1"],
-                        },
-                    ],
-                }
-            ],
-        }
-
-    def test_the_outline_is_flattened_into_source_anchored_sections(self):
-        plan = build_outline_plan(
-            self._outline(),
-            [
-                _range(0, 50),
-                _range(50, 100),
-            ],
-        )
-        assert [entry.section_id for entry in plan] == ["t1", "t2"]
-        assert plan.entries[0].source_start == 0
-        assert plan.entries[0].source_end == 50
-        assert plan.entries[1].dependencies == ("t1",)
-        assert plan.entries[0].key_concepts == ("واژه",)
-
-    def test_the_coverage_map_covers_the_whole_source(self):
-        plan = build_outline_plan(self._outline(), [_range(0, 50), _range(50, 100)])
-        coverage = build_coverage_map(plan, 100)
-        assert coverage.complete is True
-        assert coverage.missing_length == 0
-        coverage.assert_complete()
-
-    def test_the_coverage_map_reports_a_gap_in_the_outline(self):
-        plan = build_outline_plan(self._outline(), [_range(0, 50)])
-        coverage = build_coverage_map(plan, 100)
-        assert coverage.complete is False
-        assert coverage.missing_length == 50
-        with pytest.raises(SourceCoverageError):
-            coverage.assert_complete()
-
-    def test_an_outline_without_known_units_yields_no_fake_ranges(self):
-        plan = build_outline_plan(self._outline(), [])
-        assert plan.entries == ()
-
-
-def _range(start: int, end: int):
-    from gamas_bot.booklet.coverage import SourceRange
-
-    return SourceRange(start, end)
+def test_canonical_plan_ranges_are_the_coverage_map():
+    document = NormalizedDocument.from_source_text(_source(2))
+    plan = plan_from_document(document)
+    ranges = tuple(item for topic in plan.topics for item in topic.source_ranges)
+    coverage = build_coverage(ranges, len(document.text))
+    assert coverage.complete
+    assert coverage.missing_length == 0
+    assert tuple(ref for topic in plan.topics for ref in topic.source_block_ids) == plan.coverage_requirements
 
 
 # ---------------------------------------------------------------------------
@@ -240,7 +208,8 @@ class TestEndToEndCoverage:
         text = _source(4)
         settings = make_settings(avalai_api_key="k", note_compile=False)
         trace = pipeline.PipelineTrace()
-        with patch.object(n, "complete_json", _generation_provider()):
+        provider = _generation_provider()
+        with patch("gamas_bot.booklet.outline.complete_json", provider), patch.object(n, "complete_json", provider):
             result = asyncio.run(
                 pipeline.generate(text, settings, object(), trace=trace)
             )
@@ -251,6 +220,27 @@ class TestEndToEndCoverage:
         assert trace.failure is None
         assert result.sections
 
+    def test_partial_topic_assignment_is_not_misreported_as_all_planned_generated(self):
+        text = "# First\nFirst source concept.\n\n# Second\nSecond source concept."
+        document = NormalizedDocument.from_source_text(text)
+        plan = plan_from_document(document)
+        assert len(plan.topics) == 2
+        first = plan.topics[0]
+        section = n.NoteSection(
+            heading=first.title, paragraphs=("First source concept is covered.",),
+            section_id="only-first", topic_id=first.id, source_block_ids=first.unit_ids,
+        )
+        notes = n.StructuredNotes(
+            title="Two concepts", sections=(section,), input_ranges=tuple(
+                source_range for topic in plan.topics for source_range in topic.source_ranges
+            ),
+        )
+        # Isolate the assignment invariant from other verifier findings: only
+        # one of two planned IDs is attached to the generated section.
+        report = VerificationReport(True, [], 1.0, 1.0, 1.0)
+        answer = diagnose(notes, document, plan, report=report, source_text=text)
+        assert answer.all_planned_sections_generated is False
+
     def test_the_verification_contract_answers_all_seven_questions(self):
         text = _source(4)
         document = NormalizedDocument.from_source_text(text)
@@ -260,7 +250,10 @@ class TestEndToEndCoverage:
 
         answer = diagnose(result, document, plan, source_text=text)
         assert answer.source_processed is True
-        assert answer.all_planned_sections_generated is True
+        # The intentionally minimal provider emits one generic section for
+        # several planned topics. Verification must report that assignment gap
+        # while independently confirming complete source-range processing.
+        assert answer.all_planned_sections_generated is False
         assert answer.sections_cover_assigned_ranges is True
         assert answer.uncovered_ranges == []
         assert isinstance(answer.failed_sections, list)
@@ -352,7 +345,7 @@ class TestEmptyAndFailedSections:
         text = _source(4)
 
         async def failing(_session, _settings, *, task, user, **_kwargs):
-            raise RuntimeError("provider down")
+            raise n.LLMError("provider down")
 
         document = NormalizedDocument.from_source_text(text)
         settings = make_settings(
@@ -373,7 +366,7 @@ class TestEmptyAndFailedSections:
         text = _source(3)
 
         async def failing(_session, _settings, *, task, user, **_kwargs):
-            raise RuntimeError("provider down")
+            raise n.LLMError("provider down")
 
         document = NormalizedDocument.from_source_text(text)
         settings = make_settings(
@@ -391,27 +384,22 @@ class TestEmptyAndFailedSections:
 
 
 class TestRepair:
-    def test_repair_visits_every_actionable_node_in_one_pass(self):
-        """The repair pass must not stop after the first few missing regions."""
+    def test_actionable_missing_codes_are_supported(self):
+        """Canonical targeted repair recognizes planned missing-content gaps."""
         from gamas_bot.booklet_verification import _REPAIRABLE
 
         for code in ("missing_number", "missing_topic", "missing_source_block"):
             assert code in _REPAIRABLE
 
-    def test_an_extra_repair_round_is_bounded_by_the_hard_limit(self):
-        from gamas_bot.booklet_verification import MAX_REPAIR_ROUNDS
+    def test_single_repair_budget_is_bounded_and_size_aware(self):
+        from gamas_bot.config import DEFAULT_NOTE_REPAIR_BUDGET, MAX_NOTE_REPAIR_BUDGET
+        from gamas_bot.booklet.verification import repair_budget_for_booklet
 
-        assert MAX_REPAIR_ROUNDS >= 1
-        assert MAX_REPAIR_ROUNDS <= 64
-
-    def test_the_configured_round_budget_is_bounded(self):
-        from gamas_bot.config import DEFAULT_NOTE_MAX_REPAIR_ROUNDS
-        from gamas_bot.booklet.repair import _clamp_rounds
-
-        assert _clamp_rounds(0) == 1
-        assert _clamp_rounds(1) == 1
-        assert _clamp_rounds(1000) <= 8
-        assert DEFAULT_NOTE_MAX_REPAIR_ROUNDS >= 1
+        assert 1 <= DEFAULT_NOTE_REPAIR_BUDGET <= MAX_NOTE_REPAIR_BUDGET == 8
+        assert repair_budget_for_booklet(4, 1, 1) == 1
+        assert repair_budget_for_booklet(4, 6, 3) == 3
+        assert repair_budget_for_booklet(4, 1000, 1000) == 4
+        assert repair_budget_for_booklet(0, 1000, 1000) == 0
 
     def test_repair_restores_a_missing_number_from_the_source(self):
         measured = "طول نمونه در آزمایش برابر ۷۵ میلی‌متر است."
@@ -501,8 +489,8 @@ class TestLimitTaxonomy:
         assert classify_limit("note_chunk_chars") == "REQUEST"
         assert classify_limit("note_max_output_tokens") == "OUTPUT"
         assert classify_limit("note_pack_target_chars") == "REQUEST"
+        assert classify_limit("note_repair_budget") == "REQUEST"
         assert classify_limit("office_max_chars") == "DELIVERY"
-        assert classify_limit("MAX_REPAIR_ROUNDS") == "PACKING"
 
     def test_an_unknown_limit_is_not_silently_classified(self):
         assert classify_limit("no_such_limit") is None

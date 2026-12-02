@@ -72,7 +72,6 @@ def test_central_dispatch_reserves_budget_and_skips_exhausted_route(tmp_path):
             llm_primary_max_in_flight=3,
             llm_fallback_max_in_flight=1,
             llm_slot_wait_timeout=0,
-            note_hedge_after=30,  # central router must still disable hedging
             avalai_rpm_limit=0,
             avalai_tpm_limit=0,
             avalai_rpd_limit=2,

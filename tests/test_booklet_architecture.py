@@ -6,7 +6,7 @@ Before consolidation the same generation pipeline lived in two places: the
 
 * the legacy module names still import, and are the *same module object* as
   their canonical home (so monkeypatch seams keep working);
-* repair constants have exactly one definition;
+* the actionable repair policy is canonical and the call budget has one owner;
 * the package stays import-light (no ``gamas_bot.notes`` / ``gamas_bot.llm``).
 """
 
@@ -45,14 +45,17 @@ def test_every_legacy_public_name_is_available_from_the_canonical_module() -> No
         assert not missing, f"{legacy} lost {missing}"
 
 
-def test_repair_constants_have_a_single_definition() -> None:
+def test_repair_policy_has_one_authoritative_budget() -> None:
     from gamas_bot.booklet import repair, verification
+    from gamas_bot.config import DEFAULT_NOTE_REPAIR_BUDGET, MAX_NOTE_REPAIR_BUDGET
 
     assert verification.REPAIRABLE_ISSUE_CODES is repair.REPAIRABLE_ISSUE_CODES
     assert verification._REPAIRABLE is repair.REPAIRABLE_ISSUE_CODES
-    assert verification.MAX_REPAIR_ROUNDS == repair.MAX_REPAIR_ROUNDS
-    assert verification.DEFAULT_REPAIR_ROUNDS == repair.DEFAULT_REPAIR_ROUNDS
-    assert repair.MAX_REPAIR_ROUNDS <= 64
+    assert 0 < DEFAULT_NOTE_REPAIR_BUDGET <= MAX_NOTE_REPAIR_BUDGET == 8
+    assert verification.repair_budget_for_booklet(4, 1, 1) == 1
+    assert verification.repair_budget_for_booklet(4, 6, 3) == 3
+    assert verification.repair_budget_for_booklet(4, 1000, 1000) == 4
+    assert verification.repair_budget_for_booklet(0, 1000, 1000) == 0
 
 
 def test_the_pipeline_entry_point_is_the_only_orchestration_boundary() -> None:

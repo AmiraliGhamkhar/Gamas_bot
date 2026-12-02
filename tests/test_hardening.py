@@ -10,7 +10,6 @@ overrides, and a tip cap that reordered the model's advice.
 
 from __future__ import annotations
 
-import asyncio
 import os
 import tempfile
 import unittest
@@ -19,7 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
-from gamas_bot import config, llm, stt
+from gamas_bot import config, stt
 from gamas_bot.bot import GamasBot
 from gamas_bot.db import Database, TooManyActiveJobsError
 from gamas_bot.docx_export import DocumentMeta, build_notes_docx
@@ -44,7 +43,7 @@ class _BotHarness(unittest.IsolatedAsyncioTestCase):
             db_path=root / "hardening.db",
             temp_dir=root / "tmp",
             receipt_dir=root / "receipts",
-            **{"note_api_key": "", "note_api_base_url": ""},
+
         )
         self.settings.temp_dir.mkdir(parents=True, exist_ok=True)
         self.settings.receipt_dir.mkdir(parents=True, exist_ok=True)
@@ -187,24 +186,6 @@ class SttSkipTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(stt.STTTransientError) as ctx:
             await stt.transcribe(audio, settings, session=object())
         self.assertIn("Speechmatics", str(ctx.exception))
-
-
-# ---------------------------------------------------------------------------
-# LLM hedging
-# ---------------------------------------------------------------------------
-
-
-class HedgeTests(unittest.IsolatedAsyncioTestCase):
-    async def test_an_unexpected_exception_is_not_swallowed(self):
-        async def boom():
-            raise ValueError("local gateway returned nonsense")
-
-        async def slow():
-            await asyncio.sleep(0.05)
-            return "never"
-
-        with self.assertRaises(ValueError):
-            await llm._hedge_two(boom, slow, 0.0)
 
 
 # ---------------------------------------------------------------------------

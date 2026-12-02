@@ -13,10 +13,12 @@ platform must not be advertised as configuration again.
 
 from __future__ import annotations
 
+import html
 import os
 import re
 import unittest
 from pathlib import Path
+from urllib.parse import unquote
 from unittest import mock
 
 from gamas_bot import config
@@ -83,8 +85,6 @@ DOCUMENTED_DEFAULTS: tuple[tuple[str, str, str], ...] = (
     ("STT_OPENAI_MAX_UPLOAD_BYTES", "stt_openai_max_upload", "int"),
     ("STT_OPENAI_MAX_IN_FLIGHT", "stt_openai_max_in_flight", "int"),
     ("NOTE_PROVIDERS", "note_providers", "csv"),
-    ("NOTE_PROVIDER", "note_provider", "str"),
-    ("NOTE_MODEL", "note_model", "str"),
     ("OPENROUTER_API_KEY", "openrouter_api_key", "str"),
     ("OPENROUTER_BASE_URL", "openrouter_base_url", "str"),
     ("OPENROUTER_MODEL", "openrouter_model", "str"),
@@ -106,13 +106,12 @@ DOCUMENTED_DEFAULTS: tuple[tuple[str, str, str], ...] = (
     ("NOTE_STRUCTURED_OUTPUT", "note_structured_output", "bool"),
     ("NOTE_PROGRESSIVE_BOOKLET", "note_progressive_booklet", "bool"),
     ("NOTE_COMPLETENESS_FILL", "note_completeness_fill", "bool"),
-    ("NOTE_MAX_REPAIR_ATTEMPTS", "note_max_repair_attempts", "int"),
+    ("NOTE_REPAIR_BUDGET", "note_repair_budget", "int"),
     ("NOTE_ENABLE_DETERMINISTIC_FALLBACK", "note_enable_deterministic_fallback", "bool"),
     ("NOTE_COMPILE", "note_compile", "bool"),
     ("NOTE_STRICT_GROUNDING", "note_strict_grounding", "bool"),
     ("NOTE_QUALITY_GATE", "note_quality_gate", "str"),
     ("NOTE_PDF_ENGINE", "note_pdf_engine", "str"),
-    ("NOTE_HEDGE_AFTER_SECONDS", "note_hedge_after", "float"),
     ("NOTE_COMPILE_PROVIDER", "note_compile_provider", "str"),
     ("NOTE_COMPILE_MAX_CHARS", "note_compile_max_chars", "int"),
     ("NOTE_REASONING_EFFORT", "note_reasoning_effort", "str"),
@@ -218,6 +217,27 @@ class EnvExampleCoverageTests(unittest.TestCase):
         unknown = sorted(name for name in example_values() if name not in read)
         self.assertEqual(unknown, [], f".env.example documents unused variables: {unknown}")
 
+    def test_repair_budget_is_zero_disableable_and_hard_capped(self):
+        from gamas_bot.config import MAX_NOTE_REPAIR_BUDGET
+
+        for raw, expected in (("0", 0), ("3", 3), ("100", MAX_NOTE_REPAIR_BUDGET)):
+            with self.subTest(raw=raw), mock.patch.dict(
+                os.environ, {"NOTE_REPAIR_BUDGET": raw}, clear=True
+            ):
+                settings = from_env(env_file="/nonexistent")
+                self.assertEqual(settings.note_repair_budget, expected)
+
+    def test_obsolete_repair_attempt_and_round_settings_are_ignored(self):
+        with mock.patch.dict(
+            os.environ,
+            {"NOTE_MAX_REPAIR_ATTEMPTS": "1", "NOTE_MAX_REPAIR_ROUNDS": "99"},
+            clear=True,
+        ):
+            settings = from_env(env_file="/nonexistent")
+        self.assertEqual(settings.note_repair_budget, 4)
+        self.assertFalse(hasattr(settings, "note_max_repair_attempts"))
+        self.assertFalse(hasattr(settings, "note_max_repair_rounds"))
+
 
 class DocumentedDefaultsTests(unittest.TestCase):
     def test_examples_preserve_conservative_llm_budgets_and_provider_caps(self):
@@ -240,7 +260,6 @@ class DocumentedDefaultsTests(unittest.TestCase):
             with self.subTest(setting=name):
                 self.assertEqual(int(documented[name]), getattr(defaults, attribute))
         self.assertEqual(documented["NOTE_COMPILE"].lower(), "false")
-        self.assertEqual(float(documented["NOTE_HEDGE_AFTER_SECONDS"]), 0.0)
 
     def test_documented_defaults_are_what_the_code_produces(self):
         """Setting a variable to the documented value must give that value.
@@ -289,7 +308,6 @@ class DocumentedDefaultsTests(unittest.TestCase):
         ("NOTE_REQUEST_TIMEOUT_SECONDS", "note_request_timeout", "float"),
         ("NOTE_CONCURRENCY", "note_concurrency", "int"),
         ("NOTE_TTFB_TIMEOUT_SECONDS", "note_ttfb_timeout", "float"),
-        ("NOTE_HEDGE_AFTER_SECONDS", "note_hedge_after", "float"),
         ("NOTE_STRUCTURED_OUTPUT", "note_structured_output", "bool"),
         ("NOTE_PROGRESSIVE_BOOKLET", "note_progressive_booklet", "bool"),
         ("NOTE_OPENROUTER_THROUGHPUT", "note_openrouter_throughput", "bool"),
@@ -331,46 +349,45 @@ class DocumentedDefaultsTests(unittest.TestCase):
 class ProviderDefaultsDocumentationTests(unittest.TestCase):
     """Keep the documented model inventory aligned with code defaults."""
 
-    def test_stt_default_chain_and_models_are_documented(self):
-        text = (REPO_ROOT / "docs/PROVIDERS.md").read_text(encoding="utf-8")
+    def test_stt_defaults_live_in_the_environment_inventory(self):
+        env_text = ENV_EXAMPLE.read_text(encoding="utf-8")
+        provider_text = (REPO_ROOT / "docs/PROVIDERS.md").read_text(encoding="utf-8")
         settings = default_settings()
-        self.assertIn(config.DEFAULT_STT_PROVIDERS, text)
+        self.assertIn(config.DEFAULT_STT_PROVIDERS, env_text)
         for model in (
             settings.speechmatics_model,
             settings.deepgram_model,
             settings.stt_openai_model,
         ):
-            self.assertIn(f"`{model}`", text)
+            self.assertIn(f"{model}", env_text)
+        self.assertIn("Speechmatics is the", provider_text)
+        self.assertIn("non-blocking overflow", provider_text)
+        self.assertIn(".env.example", provider_text)
 
-    def test_note_default_chain_and_models_are_documented(self):
-        text = (REPO_ROOT / "docs/PROVIDERS.md").read_text(encoding="utf-8")
-        self.assertIn(config.DEFAULT_NOTE_PROVIDERS, text)
+    def test_note_defaults_live_in_the_environment_inventory(self):
+        env_text = ENV_EXAMPLE.read_text(encoding="utf-8")
+        provider_text = (REPO_ROOT / "docs/PROVIDERS.md").read_text(encoding="utf-8")
+        self.assertIn(config.DEFAULT_NOTE_PROVIDERS, env_text)
         for model in config.DEFAULT_NOTE_MODELS.values():
-            self.assertIn(f"`{model}`", text)
+            self.assertIn(model, env_text)
+        self.assertIn("Task policy takes priority", provider_text)
+        self.assertIn("always a last fallback", provider_text)
 
-    def test_documented_default_models_match_the_code(self):
-        """Docs must not lag the shipped default models.
-
-        The previous hardcoded tuple named models the code no longer ships;
-        the consistency property that matters is: every operator page names
-        exactly the models ``config.py`` ships as per-provider defaults.
-        """
+    def test_default_model_values_have_one_documentation_source(self):
+        """Only .env.example repeats exact model defaults; guides link to it."""
+        env_text = ENV_EXAMPLE.read_text(encoding="utf-8")
         expected = (
             config.DEFAULT_AVALAI_MODEL,
             config.DEFAULT_OPENROUTER_MODEL,
             config.DEFAULT_GEMINI_MODEL,
         )
-        pages = (
-            REPO_ROOT / ".env.example",
-            REPO_ROOT / "README.md",
-            REPO_ROOT / "docs" / "PROVIDERS.md",
-            REPO_ROOT / "docs" / "CONFIGURATION.md",
-        )
-        for page in pages:
-            text = page.read_text(encoding="utf-8")
-            for model in expected:
-                with self.subTest(page=page.name, model=model):
-                    self.assertIn(model, text)
+        for model in expected:
+            with self.subTest(model=model):
+                self.assertIn(model, env_text)
+        for relative in ("README.md", "docs/CONFIGURATION.md", "docs/PROVIDERS.md"):
+            text = (REPO_ROOT / relative).read_text(encoding="utf-8")
+            with self.subTest(page=relative):
+                self.assertIn(".env.example", text)
 
 
 class SttDocumentationTests(unittest.TestCase):
@@ -382,8 +399,12 @@ class SttDocumentationTests(unittest.TestCase):
                     removed, text, f"{page} still documents the removed setting {removed}"
                 )
 
-    def test_providers_page_documents_the_real_stt_settings(self):
+    def test_providers_page_points_to_the_stt_environment_inventory(self):
         text = (REPO_ROOT / "docs/PROVIDERS.md").read_text(encoding="utf-8")
+        env = ENV_EXAMPLE.read_text(encoding="utf-8")
+        self.assertIn("Speech-to-text is a separate pipeline", text)
+        self.assertIn("OpenAI-compatible", text)
+        self.assertIn(".env.example", text)
         for name in (
             "STT_PROVIDERS",
             "STT_LANGUAGE",
@@ -397,24 +418,59 @@ class SttDocumentationTests(unittest.TestCase):
             "STT_OPENAI_MODEL",
             "STT_OPENAI_MAX_UPLOAD_BYTES",
         ):
-            self.assertIn(name, text, f"docs/PROVIDERS.md does not document {name}")
+            self.assertIn(name, env, f".env.example does not list {name}")
 
 
 class DocumentationNavigationTests(unittest.TestCase):
     """Keep the operator guides navigable after consolidation or removal."""
 
     def test_local_markdown_links_resolve(self):
-        pages = [REPO_ROOT / "README.md", REPO_ROOT / "AGENTS.md"]
-        pages.extend((REPO_ROOT / "docs").glob("*.md"))
-        pages.extend((REPO_ROOT / "tests" / "fixtures").rglob("*.md"))
+        """Check every repository Markdown link path and heading fragment."""
+        excluded = {".git", ".venv", ".pytest_cache", ".mypy_cache", ".ruff_cache", "node_modules"}
+        pages = [
+            page for page in REPO_ROOT.rglob("*.md")
+            if not (excluded & set(page.parts))
+        ]
+        heading_re = re.compile(r"^#{1,6}\s+(.+?)\s*#*\s*$", re.M)
+        link_re = re.compile(r"(?<!!)\[[^\]]+\]\(([^)]+)\)")
+
+        def page_anchors(page: Path) -> set[str]:
+            text = page.read_text(encoding="utf-8")
+            anchors: set[str] = set()
+            counts: dict[str, int] = {}
+            for heading in heading_re.findall(text):
+                heading = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", heading)
+                heading = re.sub(r"<[^>]+>", "", heading)
+                heading = html.unescape(heading.replace("`", "")).lower()
+                base = re.sub(r"[^\w\- ]", "", heading, flags=re.UNICODE)
+                base = re.sub(r"\s+", "-", base).strip("-")
+                ordinal = counts.get(base, 0)
+                counts[base] = ordinal + 1
+                anchors.add(base if ordinal == 0 else f"{base}-{ordinal}")
+            anchors.update(
+                value.lower()
+                for value in re.findall(r"<(?:a|[^>]+)\s+(?:id|name)=[\"']([^\"']+)", text, re.I)
+            )
+            return anchors
+
+        known_anchors = {page.resolve(): page_anchors(page) for page in pages}
         for page in pages:
             text = page.read_text(encoding="utf-8")
-            for target in re.findall(r"\[[^\]]+\]\(([^)]+)\)", text):
-                if "://" in target or target.startswith(("#", "mailto:")):
+            for raw_target in link_re.findall(text):
+                target = raw_target.strip().split()[0].strip("<>")
+                if target.startswith(("http://", "https://", "mailto:", "tel:", "data:")):
                     continue
-                path = target.split("#", 1)[0]
+                path, separator, fragment = target.partition("#")
+                path = unquote(path.split("?", 1)[0])
+                destination = (page.parent / path).resolve() if path else page.resolve()
                 with self.subTest(page=str(page.relative_to(REPO_ROOT)), target=target):
-                    self.assertTrue((page.parent / path).exists(), "broken local link")
+                    self.assertTrue(destination.exists(), "broken local link")
+                    if separator and fragment and destination.suffix.lower() == ".md":
+                        self.assertIn(
+                            unquote(fragment).lower(),
+                            known_anchors.get(destination, set()),
+                            "broken Markdown heading fragment",
+                        )
 
     def test_setup_guides_are_linked_from_both_indexes(self):
         for index in (REPO_ROOT / "README.md", REPO_ROOT / "docs" / "README.md"):

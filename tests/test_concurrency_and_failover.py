@@ -24,7 +24,6 @@ from gamas_bot.db import Database
 from gamas_bot.jobs import JOB_STATES, Job, JobQueue, QueueFullError
 from gamas_bot.logging_config import JsonFormatter, log_job_id
 from gamas_bot.metrics import METRICS
-from gamas_bot.notes import structure_transcript
 from gamas_bot.progress import JobProgress
 from gamas_bot.transcript import RawTranscript, Word
 from tests.support import (
@@ -136,8 +135,6 @@ def _dual_llm_settings(**overrides):
         "openrouter_api_key": "or-secret-key",
         "openrouter_base_url": "https://openrouter.ai/api/v1",
         "openrouter_model": "google/gemini-2.5-flash-lite",
-        "note_hedge_after": 0.0,
-        "llm_primary_max_in_flight": 2,
         "llm_fallback_max_in_flight": 4,
         "llm_slot_wait_timeout": 1.0,
     }
@@ -447,76 +444,39 @@ class LLMCapacityAndFailoverTests(unittest.IsolatedAsyncioTestCase):
             {
                 "api.avalai.ir": lambda _u: GateResponse(
                     200,
-                    {
-                        "id": "avalai-1",
-                        "choices": [
-                            {
-                                "index": 0,
-                                "finish_reason": "stop",
-                                "message": {
-                                    "role": "assistant",
-                                    "content": _sample_notes_json("جزوهٔ مسیر اول"),
-                                },
-                            }
-                        ],
-                    },
+                    {"choices": [{"message": {"content": "primary"}, "finish_reason": "stop"}]},
                 ),
                 "generativelanguage.googleapis.com": lambda _u: _FakeHTTPResponse(
                     200,
-                    {
-                        "candidates": [{
-                            "content": {
-                                "parts": [
-                                    {"text": _sample_notes_json("جزوهٔ مسیر پشتیبان")}
-                                ],
-                                "role": "model",
-                            },
-                            "finishReason": "STOP",
-                        }],
-                        "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5},
-                    },
+                    {"candidates": [{"content": {"parts": [{"text": "secondary"}]},
+                                     "finishReason": "STOP"}]},
                 ),
             }
         )
-        # Booklet task priority is AvalAI -> Gemini -> OpenRouter. An overflow
-        # fails over to the next provider in that configured order.
         settings = _dual_llm_settings(
             note_providers=("avalai", "gemini", "openrouter"),
             gemini_api_key="g-key",
-            # This test project explicitly has two Gemini slots. Production's
-            # Gemini cap stays configurable (one by default); OpenRouter stays
-            # at its one-slot cap and is excluded for UNKNOWN content.
             gemini_max_in_flight=2,
             llm_primary_max_in_flight=1,
             llm_fallback_max_in_flight=2,
-            note_compile=False,
-            note_strict_grounding=True,
         )
-        t_primary = asyncio.create_task(
-            structure_transcript("متن جلسهٔ اول با نکات علمی.", settings, session)
+        primary_task = asyncio.create_task(
+            llm.complete(session, settings, system="S", user="U", task="BOOKLET_PLAN")
         )
         try:
             await asyncio.wait_for(primary_entered.wait(), timeout=2.0)
-
-            # Primary (1/1) is busy; two requests must overflow immediately to
-            # the eligible Gemini route, while the primary is still blocked.
             t0 = time.monotonic()
-            n2, n3 = await asyncio.wait_for(asyncio.gather(
-                structure_transcript("متن جلسهٔ دوم با نکات علمی.", settings, session),
-                structure_transcript("متن جلسهٔ سوم با نکات علمی.", settings, session),
+            second, third = await asyncio.wait_for(asyncio.gather(
+                llm.complete(session, settings, system="S", user="U", task="BOOKLET_PLAN"),
+                llm.complete(session, settings, system="S", user="U", task="BOOKLET_PLAN"),
             ), timeout=2.0)
             self.assertLess(time.monotonic() - t0, 0.25)
-            # Route identity survives final verification: no whole-source
-            # fallback merely because a safe draft is too brief.
-            self.assertEqual(n2.title, "جزوهٔ مسیر پشتیبان")
-            self.assertEqual(n3.title, "جزوهٔ مسیر پشتیبان")
-            self.assertTrue(n2.sections and n3.sections)
+            self.assertEqual((second, third), ("secondary", "secondary"))
             self.assertFalse(release_primary.is_set())
         finally:
             release_primary.set()
-            n1 = await asyncio.wait_for(t_primary, timeout=2.0)
-        self.assertEqual(n1.title, "جزوهٔ مسیر اول")
-        self.assertTrue(n1.sections)
+            primary = await asyncio.wait_for(primary_task, timeout=2.0)
+        self.assertEqual(primary, "primary")
 
         llm_metrics = METRICS.snapshot()["providers"]["llm"]
         self.assertGreaterEqual(llm_metrics["avalai"]["overflow_skips"], 2)
@@ -570,8 +530,6 @@ class MultiUserPipelineIsolationAndCleanupTests(unittest.IsolatedAsyncioTestCase
             media_worker_concurrency=2,
             max_concurrent_uploads=2,
             dedup_window_seconds=60.0,
-            note_api_key="",
-            note_api_base_url="",
             note_providers=(),
         )
         self.settings.temp_dir.mkdir(parents=True, exist_ok=True)

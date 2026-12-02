@@ -22,10 +22,13 @@
 | Library | References to delivered Telegram files; document text may also be cached locally |
 
 Which third-party service receives a request depends on the deployment's
-private `.env` and process environment. A recoverable provider failure can send
-the same audio or text to the next configured route. Model IDs and the code-
-default chains are listed in [Providers](PROVIDERS.md); they do not identify a
-live server's actual configuration.
+private `.env` and process environment. STT and text generation have separate fallback policies. STT may route the same
+audio to a later configured speech provider when its failure is classified as
+recoverable. For LLM calls, only unambiguous rejections permit automatic
+failover; an ambiguous timeout, disconnect or server error stops the chain to
+avoid duplicate generation, but does not prove the provider never received the
+text. Model IDs and code-default orders are listed in [Providers](PROVIDERS.md);
+they do not identify a live server's actual configuration.
 
 There is no document-content classifier that filters names, identifiers, case
 narratives or other educational source text from the configured provider chain.

@@ -89,6 +89,7 @@ Keep changes small and practical.
   media-worker check. Report what actually ran; partial runs are not passes.
 - Keep the doc set short: update the affected guide, this file only if a rule
   changed, and `docs/CHANGELOG.md` for behaviour. Keep
-  `tests/test_config_consistency.py` green — it checks local links and that the
-  docs do not advertise removed settings.
+  `tests/test_config_consistency.py` green — it checks repository Markdown
+  paths/fragments, `.env.example` defaults against code and retired settings in
+  operator docs.
 - Do not commit generated artifacts, secrets or private fixtures.

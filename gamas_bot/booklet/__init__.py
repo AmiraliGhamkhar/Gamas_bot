@@ -26,7 +26,7 @@ Public surface:
   entry point used by the job layer before rendering.
 * :class:`SourceCoverageError`, :func:`build_coverage`, :func:`assert_full_coverage`
   -- the source-coverage invariant.
-* :func:`iterative_repair`, :data:`MAX_REPAIR_ROUNDS` -- bounded iterative repair.
+* :func:`iterative_repair` -- compatibility entry point for bounded repair.
 * :func:`diagnose` -- the verification contract (the seven questions).
 
 The package is the single canonical home of booklet generation: the data
@@ -76,27 +76,14 @@ from .limits import (
     classify_limit,
     limit_class,
 )
-from .outline import (
-    CoverageMap,
-    OutlineEntry,
-    OutlinePlan,
-    build_coverage_map,
-    build_outline_plan,
-    plan_from_metadata,
-)
 
 __all__ = [
     "BookletCompleteness",
-    "CoverageMap",
     "CoverageSummary",
-    "DEFAULT_REPAIR_ROUNDS",
     "DetailCoverage",
     "FinalizedBooklet",
     "LIMIT_CLASSES",
     "Limit",
-    "MAX_REPAIR_ROUNDS",
-    "OutlineEntry",
-    "OutlinePlan",
     "PipelineStage",
     "PipelineTrace",
     "RangeCoverage",
@@ -109,8 +96,6 @@ __all__ = [
     "assess_booklet_completeness",
     "assert_full_coverage",
     "build_coverage",
-    "build_coverage_map",
-    "build_outline_plan",
     "classify_limit",
     "diagnose",
     "finalize",
@@ -120,7 +105,6 @@ __all__ = [
     "iterrepair_report",
     "limit_class",
     "notes_ranges",
-    "plan_from_metadata",
     "ranges_from_sections",
     "require_full_coverage",
     "section_completeness",
@@ -129,8 +113,6 @@ __all__ = [
 
 #: Lazily resolved names: module -> attribute.
 _LAZY: dict[str, tuple[str, str]] = {
-    "DEFAULT_REPAIR_ROUNDS": ("gamas_bot.booklet.repair", "DEFAULT_REPAIR_ROUNDS"),
-    "MAX_REPAIR_ROUNDS": ("gamas_bot.booklet.repair", "MAX_REPAIR_ROUNDS"),
     "PipelineStage": ("gamas_bot.booklet.pipeline", "PipelineStage"),
     "PipelineTrace": ("gamas_bot.booklet.pipeline", "PipelineTrace"),
     "VerificationAnswer": ("gamas_bot.booklet.verification", "VerificationAnswer"),

@@ -1,5 +1,11 @@
 # گزارش بهبود ظرفیت هم‌زمانی — رسیدن به ۱۰۰٪ پتانسیل
 
+> **Archived material — not current documentation.** This file records an earlier
+> checkout or deployment procedure. Commands, settings, module names and
+> behavior may be obsolete. Use the [current documentation index](../README.md)
+> and [current deployment guide](../DEPLOYMENT.md) for live instructions.
+
+
 تاریخ: ۱۴۰۵/۰۹/۰۷ · شاخه: `arena/3cfff6d1-gamas-bot` · مبنای عدد و رقم: بنچمارک واقعی روی
 همان استک production (WSGI + SQLite WAL + اعتبارسنجی initData) در همین محیط.
 

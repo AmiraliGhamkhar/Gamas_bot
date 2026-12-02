@@ -3,8 +3,8 @@
 > **Historical verification record — not current documentation.** Every number
 > below was measured on one earlier checkout (`fb427d5`); test counts, line
 > numbers and file lists have moved since. The residual-risk list in §7 is still
-> the useful part. For current guidance read [docs/](README.md) and
-> [Testing](TESTING.md).
+> the useful part. For current guidance read [docs/](../README.md) and
+> [Testing](../TESTING.md).
 
 Scope: verify the integrated system produced by phases 1–7 (Study Packs, Review as a
 pack view, atomic reward redemption, Explore seed bank, minimal bot UX, Mini App).

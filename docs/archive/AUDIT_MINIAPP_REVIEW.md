@@ -1,5 +1,11 @@
 # بازبینی کامل مینی‌اپ گاماس — ۱۴۰۵/۰۹/۰۶ (۲۰۲۶-۱۱-۲۷)
 
+> **Archived material — not current documentation.** This file records an earlier
+> checkout or deployment procedure. Commands, settings, module names and
+> behavior may be obsolete. Use the [current documentation index](../README.md)
+> and [current deployment guide](../DEPLOYMENT.md) for live instructions.
+
+
 دامنهٔ بازبینی: تمام فایل‌های `miniapp/` (۲۰ فایل سورس)، `gamas_bot/webapp_api.py`،
 `gamas_bot/telegram_auth.py`، لایه‌های دادهٔ درگیر (`db_review.py`، `db_study_packs.py`،
 `db_users.py`)، `gamas_bot/explore_recommender.py`، `passenger_wsgi.py`،

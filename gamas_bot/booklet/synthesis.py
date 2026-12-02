@@ -11,8 +11,9 @@ from itertools import groupby
 from .. import notes as n
 from .._prompt_block import synthesis_system_prompt
 from .telemetry import record_call
+from .failure_policy import RECOVERABLE_PROVIDER_ERRORS
 from ..document_model import ContentPlan, NormalizedDocument
-from ..llm import LLMContextOverflowError, LLMError, LLMOutputBudgetError
+from ..llm import LLMContextOverflowError, LLMOutputBudgetError
 
 logger = logging.getLogger("gamas_bot.booklet_synthesis")
 MAX_SYNTHESIS_REQUESTS = 24
@@ -307,6 +308,17 @@ class _Editor:
                         "capacity" if len(message) > self.budget else "request_cap", len(entries))
             return None
         self.attempts += 1
+        checkpoint = getattr(self.router, "checkpoint", None)
+        request_id = f"compile:{self.attempts}"
+        topic_ids = tuple(dict.fromkeys(
+            entry.section.topic_id for entry in entries if entry.section.topic_id
+        ))
+        section_ids = tuple(entry.id for entry in entries if entry.id)
+        if checkpoint is not None:
+            checkpoint.record_event(
+                stage="model_request", event="compile_request", status="started",
+                request_id=request_id, topic_ids=topic_ids, section_ids=section_ids,
+            )
         try:
             async with self.router.semaphore:
                 record_call("BOOKLET_COMPILE", system=synthesis_system_prompt(), user=message,
@@ -316,11 +328,29 @@ class _Editor:
                     schema=self.schema, task="BOOKLET_COMPILE", adaptive_capacity=True, strict_json=True,
                     prefer_provider=self.router.settings.note_compile_provider, sampling_temperature=0.1,
                 )
-            return _apply(reply, self.basis, entries, self.plan, level=level,
-                          chapter_highlights=highlights, conflicts=_pair_conflicts(self.basis, entries))
-        except (LLMContextOverflowError, LLMOutputBudgetError):
+            result = _apply(reply, self.basis, entries, self.plan, level=level,
+                            chapter_highlights=highlights, conflicts=_pair_conflicts(self.basis, entries))
+            if checkpoint is not None:
+                checkpoint.record_event(
+                    stage="model_response", event="compile_response", status="validated",
+                    request_id=request_id, topic_ids=topic_ids, section_ids=section_ids,
+                )
+            return result
+        except (LLMContextOverflowError, LLMOutputBudgetError) as exc:
+            if checkpoint is not None:
+                checkpoint.record_event(
+                    stage="model_response", event="compile_response", status="failed",
+                    request_id=request_id, topic_ids=topic_ids, section_ids=section_ids,
+                    reason=type(exc).__name__,
+                )
             raise
-        except (LLMError, ValueError) as exc:
+        except (*RECOVERABLE_PROVIDER_ERRORS, ValueError) as exc:
+            if checkpoint is not None:
+                checkpoint.record_event(
+                    stage="model_response", event="compile_response", status="failed",
+                    request_id=request_id, topic_ids=topic_ids, section_ids=section_ids,
+                    reason=type(exc).__name__,
+                )
             self.rejected = True
             logger.info("synthesis kept input level=%s reason=%s sections=%d", level, type(exc).__name__, len(entries))
             return None

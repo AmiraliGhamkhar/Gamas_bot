@@ -1,5 +1,11 @@
 # Prompt 2 — Final Report: Eliminate Unintended Content Loss
 
+> **Archived material — not current documentation.** This file records an earlier
+> checkout or deployment procedure. Commands, settings, module names and
+> behavior may be obsolete. Use the [current documentation index](../README.md)
+> and [current deployment guide](../DEPLOYMENT.md) for live instructions.
+
+
 ## 1. Where content could previously be lost
 
 The pipeline was **architecturally source-preserving** at every stage
