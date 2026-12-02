@@ -4,6 +4,18 @@ Short, operator-relevant history. Detailed patches remain in Git history.
 
 ## Unreleased
 
+**Booklet generation is consolidated into one package.** The old
+`gamas_bot/booklet_outline.py`, `booklet_synthesis.py`,
+`booklet_verification.py`, `booklet_telemetry.py` and `note_planning.py`
+modules were parallel implementations of the same pipeline that the
+`gamas_bot/booklet/` package already exposed. The canonical implementations
+now live in `gamas_bot/booklet/` (`outline`, `synthesis`, `verification`,
+`telemetry`, `planning`); the top-level names remain as thin compatibility
+shims that alias the same module objects, so imports, monkeypatch seams and the
+historic logger names keep working. `booklet.repair` owns the single
+`REPAIRABLE_ISSUE_CODES` / `MAX_REPAIR_ROUNDS` definition. No generation
+behaviour, prompt, API contract or output format changes.
+
 **Booklet generation preserves educational content instead of summarising it.**
 Several instructions asked the model to be brief about the *content*: a "concise
 scientific explanation", a "short section" for a missing unit, "short"

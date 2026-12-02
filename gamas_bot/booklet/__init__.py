@@ -6,11 +6,10 @@ job layer (``bot_jobs``) and any other caller must enter the pipeline through
 generation logic themselves.
 
 The pipeline is deliberately a thin, explicit coordinator over the already
-tested building blocks that live in ``gamas_bot.notes`` and the
-``gamas_bot.booklet_*`` modules. It does not re-implement section writing,
-verification or synthesis; it wires those stages together, makes the coverage
-invariant first-class, and guarantees that the full canonical source is
-processed before a booklet is delivered.
+tested building blocks in this package and ``gamas_bot.notes``. It does not
+re-implement section writing, verification or synthesis; it wires those stages
+together, makes the coverage invariant first-class, and guarantees that the
+full canonical source is processed before a booklet is delivered.
 
 Stages (see ``docs/BOOKLET_PIPELINE.md`` for the authoritative description)::
 
@@ -23,17 +22,28 @@ Stages (see ``docs/BOOKLET_PIPELINE.md`` for the authoritative description)::
 Public surface:
 
 * :func:`generate` -- one call site for the whole pipeline.
+* :func:`finalize` -- the single render-boundary normalization/acceptance
+  entry point used by the job layer before rendering.
 * :class:`SourceCoverageError`, :func:`build_coverage`, :func:`assert_full_coverage`
   -- the source-coverage invariant.
 * :func:`iterative_repair`, :data:`MAX_REPAIR_ROUNDS` -- bounded iterative repair.
 * :func:`diagnose` -- the verification contract (the seven questions).
 
+The package is the single canonical home of booklet generation: the data
+model, the deterministic merge, the quality gate and fallback, the Global
+Outline, content planning, the section-writing support modules, editorial
+synthesis, verification/repair, telemetry and the evidence stack all live here.
+The historical top-level modules (``booklet_outline``, ``booklet_synthesis``,
+``booklet_verification``, ``booklet_telemetry`` and ``note_planning``) are
+thin compatibility shims.
+
 The heavier modules (:mod:`gamas_bot.booklet.pipeline`,
-:mod:`gamas_bot.booklet.repair`, :mod:`gamas_bot.booklet.verification`) are
-resolved **lazily** so importing :mod:`gamas_bot.booklet` never pulls in
-``gamas_bot.notes``. That keeps the import graph acyclic: ``notes_evidence``
-depends on :mod:`gamas_bot.booklet.evidence`, which must not depend back on
-``notes``.
+:mod:`gamas_bot.booklet.repair`, :mod:`gamas_bot.booklet.verification`,
+:mod:`gamas_bot.booklet.outline`, :mod:`gamas_bot.booklet.synthesis` and
+:mod:`gamas_bot.booklet.telemetry`) are resolved **lazily** so importing
+:mod:`gamas_bot.booklet` never pulls in ``gamas_bot.notes`` or the LLM client.
+That keeps the import graph acyclic: ``notes_evidence`` depends on
+:mod:`gamas_bot.booklet.evidence`, which must not depend back on ``notes``.
 """
 
 from __future__ import annotations
@@ -81,6 +91,7 @@ __all__ = [
     "CoverageSummary",
     "DEFAULT_REPAIR_ROUNDS",
     "DetailCoverage",
+    "FinalizedBooklet",
     "LIMIT_CLASSES",
     "Limit",
     "MAX_REPAIR_ROUNDS",
@@ -102,6 +113,7 @@ __all__ = [
     "build_outline_plan",
     "classify_limit",
     "diagnose",
+    "finalize",
     "find_gaps",
     "generate",
     "iterative_repair",
@@ -118,11 +130,13 @@ __all__ = [
 #: Lazily resolved names: module -> attribute.
 _LAZY: dict[str, tuple[str, str]] = {
     "DEFAULT_REPAIR_ROUNDS": ("gamas_bot.booklet.repair", "DEFAULT_REPAIR_ROUNDS"),
-    "MAX_REPAIR_ROUNDS": ("gamas_bot.booklet_verification", "MAX_REPAIR_ROUNDS"),
+    "MAX_REPAIR_ROUNDS": ("gamas_bot.booklet.repair", "MAX_REPAIR_ROUNDS"),
     "PipelineStage": ("gamas_bot.booklet.pipeline", "PipelineStage"),
     "PipelineTrace": ("gamas_bot.booklet.pipeline", "PipelineTrace"),
     "VerificationAnswer": ("gamas_bot.booklet.verification", "VerificationAnswer"),
     "diagnose": ("gamas_bot.booklet.verification", "diagnose"),
+    "FinalizedBooklet": ("gamas_bot.booklet.pipeline", "FinalizedBooklet"),
+    "finalize": ("gamas_bot.booklet.pipeline", "finalize"),
     "generate": ("gamas_bot.booklet.pipeline", "generate"),
     "iterative_repair": ("gamas_bot.booklet.repair", "iterative_repair"),
     "iterrepair_report": ("gamas_bot.booklet.repair", "iterrepair_report"),

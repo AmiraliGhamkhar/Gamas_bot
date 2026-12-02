@@ -1,7 +1,8 @@
 """Bounded iterative repair for the booklet pipeline.
 
-The single-pass repair inside :func:`gamas_bot.booklet_verification.verify_and_repair`
-already visits every identified node once. This module adds the *loop* the
+The single-pass repair inside
+:func:`gamas_bot.booklet.verification.verify_and_repair` already visits every
+identified node once. This module adds the *loop* the
 pipeline requires (requirement: do not stop after a fixed number of gaps if
 additional gaps remain)::
 
@@ -28,13 +29,15 @@ from .coverage import (
 )
 
 if TYPE_CHECKING:
-    from gamas_bot.booklet_verification import VerificationReport
+    from gamas_bot.document_model import ContentPlan, NormalizedDocument
     from gamas_bot.notes import FailedSection, StructuredNotes
     from gamas_bot.notes import SectionWriter as _SectionWriter
-    from gamas_bot.document_model import ContentPlan, NormalizedDocument
+
+    from .verification import VerificationReport
 
 __all__ = [
     "DEFAULT_REPAIR_ROUNDS",
+    "MAX_REPAIR_ROUNDS",
     "REPAIRABLE_ISSUE_CODES",
     "actionable_gaps",
     "iterative_repair",
@@ -42,12 +45,9 @@ __all__ = [
     "iterrepair_report",
 ]
 
-#: Default number of repair rounds when a caller does not specify one. Kept
-#: well below :data:`MAX_REPAIR_ROUNDS` so normal booklets converge quickly.
-DEFAULT_REPAIR_ROUNDS = 4
-
 #: Issue codes that represent actionable, repairable gaps (coverage or factual).
-#: Single logical set shared with ``booklet_verification.REPAIRABLE_ISSUE_CODES``.
+#: This is the single source of truth; the legacy verification module used to
+#: carry a second copy that could drift from this one.
 REPAIRABLE_ISSUE_CODES = frozenset(
     {
         "number_mismatch",
@@ -66,6 +66,16 @@ REPAIRABLE_ISSUE_CODES = frozenset(
     }
 )
 
+#: Hard safety limit on the number of verify/repair iterations. Each round
+#: repairs *every* actionable node, so one extra round is usually enough; this
+#: cap only prevents an infinite loop when a provider keeps returning
+#: unrepairable output.
+MAX_REPAIR_ROUNDS = 8
+
+#: Default number of repair rounds when a caller does not specify one. Kept
+#: well below :data:`MAX_REPAIR_ROUNDS` so normal booklets converge quickly.
+DEFAULT_REPAIR_ROUNDS = 4
+
 
 def actionable_gaps(report: "VerificationReport | None") -> bool:
     """Return whether ``report`` still contains repairable coverage/factual gaps."""
@@ -78,11 +88,6 @@ def actionable_gaps(report: "VerificationReport | None") -> bool:
 
 
 def _clamp_rounds(max_repair_rounds: int | None) -> int:
-    # ``MAX_REPAIR_ROUNDS`` lives on the verification module (single source of
-    # truth). It is imported lazily so this package never imports
-    # ``gamas_bot.notes`` at module level.
-    from gamas_bot.booklet_verification import MAX_REPAIR_ROUNDS
-
     if max_repair_rounds is None:
         return DEFAULT_REPAIR_ROUNDS
     return max(1, min(int(max_repair_rounds), MAX_REPAIR_ROUNDS))
@@ -101,7 +106,7 @@ async def iterative_repair(
 ) -> "StructuredNotes":
     """Iteratively verify and repair until no actionable gaps remain or rounds end.
 
-    Each round calls :func:`gamas_bot.booklet_verification.verify_and_repair`,
+    Each round calls :func:`gamas_bot.booklet.verification.verify_and_repair`,
     which itself repairs *every* identified node in that round. The loop keeps
     going while the verification report still reports actionable gaps and the
     round budget (bounded by :data:`MAX_REPAIR_ROUNDS`) is not exhausted.
@@ -111,7 +116,7 @@ async def iterative_repair(
     canonical source is still not fully covered -- an explicit failure instead
     of a silently truncated booklet.
     """
-    from gamas_bot.booklet_verification import verify_and_repair
+    from .verification import verify_and_repair
 
     rounds = _clamp_rounds(max_repair_rounds)
     current = notes

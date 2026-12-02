@@ -25,7 +25,7 @@ from telethon.tl.custom import Message
 from . import texts
 from .artifact_validation import validate_docx_artifact, validate_pdf_artifact
 from .bot_deps import deps_for
-from .booklet_telemetry import enter_job_scope, exit_job_scope
+from .booklet.telemetry import enter_job_scope, exit_job_scope
 from .bot_ui import ACTIVE_LIMIT_MESSAGE
 from .db import InsufficientBalanceError, TooManyActiveJobsError
 from .db_study_packs import (
@@ -59,15 +59,12 @@ from .logging_config import log_job_id
 from .media import MediaInfo, convert_to_pptx
 from .metrics import METRICS
 from .document_model import NormalizedDocument
+from .booklet.pipeline import finalize as finalize_booklet
 from .notes import (
     NoteQualityError,
     StructuredNotes,
     StructuringError,
     build_presentation_document,
-    enforce_final_acceptance,
-    ensure_structured_booklet,
-    gate_notes,
-    structurally_valid_booklet,
     structure_presentation,
 )
 from .presentations import (
@@ -1392,8 +1389,21 @@ class JobPipelineMixin:
             finally:
                 exit_job_scope(job_scope)
             source = document_text.text if isinstance(document_text, NormalizedDocument) else document_text
-            notes = ensure_structured_booklet(notes, source)
-            quality_state = getattr(notes, "quality_state", "VERIFIED")
+            finalized = finalize_booklet(
+                notes,
+                source,
+                settings=self.settings,
+                mode=self.settings.note_mode,
+                stage="generation_boundary",
+                verify=False,
+            )
+            if finalized.notes is None:
+                # Normalization failed, which is a generation failure at this
+                # stage; the render boundary is the only place that classifies
+                # an unusable booklet as ``note_failure="structure"``.
+                raise StructuringError("booklet structure is invalid")
+            notes = finalized.notes
+            quality_state = finalized.quality_state or "VERIFIED"
             if job_meta is not None:
                 job_meta["note_quality"] = quality_state
             logger.info(
@@ -1466,8 +1476,18 @@ class JobPipelineMixin:
             finally:
                 exit_job_scope(job_scope)
             source_document = document or build_presentation_document(outline, transcript_text)
-            notes = ensure_structured_booklet(notes, source_document)
-            job.meta["note_quality"] = getattr(notes, "quality_state", "VERIFIED")
+            finalized = finalize_booklet(
+                notes,
+                source_document,
+                settings=self.settings,
+                mode=self.settings.note_mode,
+                stage="generation_boundary",
+                verify=False,
+            )
+            if finalized.notes is None:
+                raise StructuringError("booklet structure is invalid")
+            notes = finalized.notes
+            job.meta["note_quality"] = finalized.quality_state or "VERIFIED"
             logger.info(
                 "note final job=%s quality=%s outcome=generated",
                 job.submission_id, job.meta["note_quality"],
@@ -1532,26 +1552,17 @@ class JobPipelineMixin:
                         source_text = str(document_text() or "")
                     except Exception:
                         logger.warning("booklet source could not be read for structural check")
-            try:
-                notes = ensure_structured_booklet(notes, source_text)
-                if notes.verification_report is None and getattr(self.settings, "note_strict_grounding", False):
-                    if source_text.strip():
-                        notes, final_report = gate_notes(notes, source_text, strict=True, mode="full")
-                        notes = enforce_final_acceptance(
-                            notes, final_report, mode="full", stage="render_boundary", allow_incomplete=True
-                        )
-                    else:
-                        logger.warning(
-                            "booklet render boundary skipped source gate: missing source text submission=%s",
-                            job.submission_id,
-                        )
-                        if isinstance(getattr(job, "meta", None), dict):
-                            job.meta.setdefault("note_quality", "DEGRADED")
-                if not structurally_valid_booklet(notes):
-                    raise StructuringError("booklet structure is invalid")
-                if isinstance(getattr(job, "meta", None), dict):
-                    job.meta["note_quality"] = getattr(notes, "quality_state", "VERIFIED")
-            except (NoteQualityError, StructuringError):
+            # The pipeline owns the render-boundary normalization and final
+            # acceptance; the job layer only maps the outcome to job metadata
+            # and user-facing delivery notices.
+            finalized = finalize_booklet(
+                notes,
+                source_text,
+                settings=self.settings,
+                mode="full",
+                stage="render_boundary",
+            )
+            if finalized.notes is None:
                 logger.warning(
                     "booklet rejected at render boundary: no usable structure submission=%s",
                     job.submission_id,
@@ -1560,6 +1571,16 @@ class JobPipelineMixin:
                 job.meta["note_failure"] = "structure"
                 job.meta["booklet_render_incomplete"] = True
                 job.meta["delivery_failed"] = True
+            else:
+                notes = finalized.notes
+                if isinstance(getattr(job, "meta", None), dict):
+                    job.meta["note_quality"] = finalized.quality_state or "VERIFIED"
+                    if (
+                        not source_text.strip()
+                        and getattr(self.settings, "note_strict_grounding", False)
+                        and notes.verification_report is None
+                    ):
+                        job.meta.setdefault("note_quality", "DEGRADED")
         booklet_title = short_title(
             getattr(notes, "title", "") if notes is not None else "",
             fallback=FALLBACK_BOOKLET,

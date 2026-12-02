@@ -49,7 +49,7 @@ from .http_util import (
     retry_after_seconds as _retry_after_seconds,
     sanitize_error_text as _sanitize_error_text,
 )
-from .booklet_telemetry import record_provider_tokens, record_wire
+from .booklet.telemetry import record_provider_tokens, record_wire
 from .logging_config import collect_configured_secrets
 from .llm_profiles import (
     ModelCapacity,

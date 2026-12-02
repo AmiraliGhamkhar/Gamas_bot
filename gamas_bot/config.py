@@ -143,7 +143,7 @@ DEFAULT_NOTE_PACK_TARGET_CHARS = 20000
 DEFAULT_NOTE_MAX_OUTPUT_TOKENS = 65536
 #: Maximum number of verify/repair iterations the booklet pipeline may run when
 #: residual coverage/factual gaps remain after the first pass. Bounded by
-#: ``MAX_REPAIR_ROUNDS`` in ``booklet_verification`` (hard safety limit).
+#: ``MAX_REPAIR_ROUNDS`` in ``booklet.repair`` (hard safety limit).
 #:
 #: The default is ``1``: one verify/repair/verify cycle, i.e. the historical
 #: single-pass behaviour, where the repair pass already visits *every*
@@ -761,7 +761,7 @@ class Settings:
     #: value limits the total number of node-repair requests per booklet.
     note_max_repair_attempts: int = -1
     #: Maximum verify/repair iterations per booklet (see DEFAULT_NOTE_MAX_REPAIR_ROUNDS).
-    #: Bounded by the hard MAX_REPAIR_ROUNDS cap in booklet_verification.
+    #: Bounded by the hard MAX_REPAIR_ROUNDS cap in booklet.repair.
     note_max_repair_rounds: int = DEFAULT_NOTE_MAX_REPAIR_ROUNDS
     #: Construct a local source-preserving StructuredNotes artifact when every
     #: eligible LLM route for a chunk (or the sole chunk) has failed.
