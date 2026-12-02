@@ -27,7 +27,7 @@ Canonical Source               (the full transcript / document text — never tr
   ↓
 Normalization                  (document_model.normalize_source_text)
   ↓
-Global Outline                 (booklet_outline.py — the authoritative planning artifact)
+Global Outline                 (booklet.outline — the authoritative planning artifact)
   ↓
 Coverage Map                   (booklet.outline.build_coverage_map — planned section → source interval)
   ↓
@@ -41,7 +41,7 @@ Deterministic Merge            (notes.merge_structured_notes — reduce step)
   ↓
 Coverage Verification          (booklet.coverage.build_coverage)
   ↓
-Targeted Repair                (booklet_verification.verify_and_repair — bounded loop)
+Targeted Repair                (booklet.verification.verify_and_repair — bounded loop)
   ↓
 Final Verification             (booklet.coverage.assert_full_coverage — explicit failure)
   ↓
@@ -108,7 +108,7 @@ canonical text.
 
 ### 2.4 Global Outline — an explicit, authoritative stage
 
-`gamas_bot/booklet_outline.py` generates a **Global Outline** over the exact
+`gamas_bot/booklet/outline.py` generates a **Global Outline** over the exact
 source ranges. It is enabled with `NOTE_LLM_PLANNER=true`.
 
 The outline is a *planning artifact*, never source evidence:
@@ -124,7 +124,7 @@ outline is never silently replaced with a different plan — the job fails
 explicitly.
 
 The outline is the **authoritative structural plan** for generation. After it
-is validated, `note_planning.outline_to_plan()` derives the canonical
+is validated, `booklet.planning.outline_to_plan()` derives the canonical
 `ContentPlan` from it: every outline chapter/topic becomes a `PlanTopic`, with
 its `source_ranges`, `description`, `critical_terms` (from `key_terms`),
 `important_numbers`, `depends_on` (from `dependencies`) and chapter grouping
@@ -238,7 +238,7 @@ any scale.
 
 ### 2.10 Targeted Repair
 
-`gamas_bot/booklet_verification.py` verifies the merged booklet and repairs
+`gamas_bot/booklet/verification.py` verifies the merged booklet and repairs
 every actionable node it identifies. See [§5](#5-repair).
 
 ### 2.11 Final Verification
@@ -255,6 +255,15 @@ A measured gap raises `gamas_bot.booklet.coverage.SourceCoverageError`. A
 booklet with an unresolved gap is **not** delivered as complete.
 
 ### 2.12 Rendering and Delivery
+
+Before rendering, the job layer calls the pipeline's finalization entry point
+(`gamas_bot.booklet.pipeline.finalize`). This is the **only** render-boundary
+implementation: it normalizes the generated structure, runs the evidence gate
+and final acceptance when strict grounding is enabled, and returns a
+`FinalizedBooklet` whose `notes` are render-ready (or `None` with
+`failure="structure"`). `bot_jobs.py` maps that outcome to `note_failure`,
+`booklet_render_incomplete`, `delivery_failed`, `note_quality` and the
+user-facing structure notice; it no longer embeds gate/acceptance logic.
 
 `gamas_bot/docx_export.py` (Word), `gamas_bot/notes_pdf.py` (PDF, Typst with
 a ReportLab fallback) and `gamas_bot/review_sheet_html.py` (the offline
@@ -306,7 +315,7 @@ assert summary.gaps == []
 | --- | --- |
 | `notes.with_provenance` | rejects a non-partition before verification or rendering: gaps, overlaps, reordering and forged block ids all raise `StructuringError`. |
 | `notes.finish_and_synthesize` | attaches the exact `input_ranges` partition to the merged booklet. |
-| `booklet_verification.verify_and_repair` | verifies the merged booklet against the plan and the source. |
+| `booklet.verification.verify_and_repair` | verifies the merged booklet against the plan and the source. |
 | `booklet.pipeline.generate` | the **Final Coverage Verification** stage: raises `SourceCoverageError` on a gap. |
 | `booklet.repair.require_full_coverage` | the same check, callable on its own. |
 
@@ -394,7 +403,7 @@ classify_limit("office_max_chars")        # "DELIVERY"
 | `EDIT_MESSAGE_RESERVE_CHARS` | PACKING | `notes.EDIT_MESSAGE_RESERVE_CHARS` |
 | `MAX_CONTEXT_SPLITS` | PACKING | `notes.MAX_CONTEXT_SPLITS` |
 | `MAX_NOTE_CHUNKS` | PACKING | `notes.MAX_NOTE_CHUNKS` |
-| `MAX_REPAIR_ROUNDS` | PACKING | `booklet_verification.MAX_REPAIR_ROUNDS` |
+| `MAX_REPAIR_ROUNDS` | PACKING | `booklet.repair.MAX_REPAIR_ROUNDS` |
 | `raw_fallback_file_chars` | DELIVERY | `config` |
 | `raw_fallback_max_files` | DELIVERY | `config` |
 | `office_max_chars` | DELIVERY | `config` |
@@ -414,13 +423,13 @@ generate → verify → find gaps → repair gaps → verify again → repeat
 ```
 
 Each round is one verify/repair/verify cycle
-(`booklet_verification.verify_and_repair`). A repair pass already visits
+(`booklet.verification.verify_and_repair`). A repair pass already visits
 **every** identified node once, so a round never handles only the first few
 gaps.
 
 Two bounded knobs control it:
 
-* `MAX_REPAIR_ROUNDS` = `8` (`booklet_verification`) is the hard safety cap on
+* `MAX_REPAIR_ROUNDS` = `8` (`booklet.repair`) is the hard safety cap on
   verify/repair iterations.
 * `NOTE_MAX_REPAIR_ROUNDS` (`config.DEFAULT_NOTE_MAX_REPAIR_ROUNDS`, default
   `1`) is the operator budget forwarded to `verify_and_repair`. At the default
@@ -434,7 +443,7 @@ verify→repair→verify loop with a final coverage assertion, but it is **not**
 the default `generate()` path — `generate()` uses `verify_and_repair` directly.
 
 The loop stops early when the verification report no longer holds an actionable
-gap. Actionable codes are `_REPAIRABLE` in `booklet_verification`:
+gap. Actionable codes are `_REPAIRABLE` in `booklet.verification`:
 
 ```
 number_mismatch, unit_mismatch, date_mismatch, unsupported_term,
@@ -554,17 +563,21 @@ gamas_bot/booklet/
   completeness.py      range / semantic / detail coverage (pure, §3.2)
   coverage.py          the source-coverage invariant (pure)
   limits.py            the limit taxonomy
-  models.py            the booklet data model (canonical; notes.py re-exports)
-  merge.py             the deterministic merge (canonical; notes.py re-exports)
+  models.py            the booklet data model (canonical)
+  merge.py             the deterministic merge (canonical)
   gate.py              the evidence gate and final acceptance (canonical)
   fallback.py          the deterministic fallback (canonical)
-  outline.py           Global Outline -> OutlinePlan + CoverageMap
-  pipeline.py          generate() -- the single orchestration entry point
-  planning.py          compatibility re-exports of the planning surface
-  repair.py            bounded iterative repair + require_full_coverage
-  section_writer.py    compatibility re-exports of the section writer
-  synthesis.py         compatibility re-exports of the synthesis surface
-  verification.py      diagnose() -- the seven verification questions
+  outline.py           Global Outline: LLM generation, validation, OutlinePlan,
+                       CoverageMap (canonical)
+  pipeline.py          generate() -- generation orchestration entry point;
+                       finalize() -- the single render-boundary finalization
+                       entry point (normalization + final acceptance)
+  planning.py          extractive content planning + outline_to_plan
+  repair.py            repair constants + bounded iterative repair
+  synthesis.py         bounded edit-only editorial synthesis
+  telemetry.py         failure-safe job-local counters
+  verification.py      deterministic verification + bounded node repair +
+                       the seven-question diagnose() contract
   evidence/            the evidence stack, split by responsibility
     signals.py         hard-fact extraction + normalisation primitives
     source_evidence.py the source index
@@ -575,23 +588,39 @@ gamas_bot/booklet/
     quality.py         tables, tips and the combined verdict
 ```
 
-The canonical implementations stay where they were (`gamas_bot/notes.py` for
-the prompts, the section writer, the repair document and the pipeline
-orchestration, `document_model.py`, `semantic_segments.py`, `note_planning.py`,
-`booklet_outline.py`, `booklet_synthesis.py`, `booklet_verification.py`). The
-modules above either implement new behaviour (coverage, limits, outline,
-pipeline, repair, verification) or hold code that was moved out of a module
-that had grown past one responsibility (the data model, the merge, the gate,
-the fallback).
+There is exactly **one** booklet-generation architecture. The package above is
+the canonical implementation. The pieces that historically lived in top-level
+modules with a ``booklet_`` prefix (and in ``note_planning.py``) were moved
+into it, so generation, planning, synthesis, verification, telemetry and the
+data model are all one package with one import graph. The prompts and the
+section writer still live in ``gamas_bot/notes.py``, and
+``document_model.py`` / ``semantic_segments.py`` / ``llm.py`` / ``config.py``
+remain their own modules; the package wires them together rather than
+duplicating them.
 
-Two compatibility facades keep every historical import working:
+Compatibility facades keep every historical import working, and each one
+aliases the *same module object* (not a copy), so monkeypatched collaborator
+seams keep working too:
 
-* `gamas_bot/notes.py` re-exports the model, the merge, the gate and the
-  fallback (`from gamas_bot.notes import StructuredNotes` still works);
+* `gamas_bot/booklet_outline.py` -> `booklet.outline`
+* `gamas_bot/booklet_synthesis.py` -> `booklet.synthesis`
+* `gamas_bot/booklet_verification.py` -> `booklet.verification`
+* `gamas_bot/booklet_telemetry.py` -> `booklet.telemetry`
+* `gamas_bot/note_planning.py` -> `booklet.planning`
+* `gamas_bot/notes.py` re-exports the model, the merge, the gate, the fallback
+  and the section writer (`from gamas_bot.notes import StructuredNotes` still
+  works);
 * `gamas_bot/notes_evidence.py` re-exports the evidence stack.
 
-Both are locked by `tests/test_booklet_compat_api.py`, which also asserts that
-the re-exported names are the *same objects*, not copies.
+The telemetry logger names (`gamas_bot.booklet_telemetry`,
+`gamas_bot.booklet_synthesis`, `gamas_bot.booklet_outline`,
+`gamas_bot.booklet_verification`, `gamas_bot.note_planning`) are preserved
+explicitly, so existing log filters, dashboards and `assertLogs`/`caplog`
+selectors keep their current names.
+
+These contracts are locked by `tests/test_booklet_compat_api.py`, which also
+asserts that the re-exported names are the *same objects*, not copies, and that
+`import gamas_bot.booklet` does not pull in `gamas_bot.notes` or the LLM client.
 
 ---
 

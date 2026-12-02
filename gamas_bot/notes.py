@@ -74,7 +74,7 @@ from ._prompt_block import (  # noqa: F401  (re-exported public prompt surface)
     synthesis_system_prompt,
 )
 
-from .booklet_telemetry import (
+from .booklet.telemetry import (
     BookletTelemetry,
     current_job_id,
     current_telemetry,
@@ -92,7 +92,7 @@ from .llm import (
 )
 from .llm_profiles import get_provider_profile, task_output_tokens
 from .llm_quota import estimate_tokens
-from .note_planning import maybe_refine_plan
+from .booklet.planning import maybe_refine_plan
 from .notes_evidence import (
     MIN_CLAIM_SUPPORT,
     NoteQualityReport,
@@ -207,7 +207,7 @@ from .booklet.models import (  # noqa: F401  (compatibility re-export)
 if TYPE_CHECKING:
     # Re-exported for type checkers: the booklet model annotates its
     # ``verification_report`` field with this type.
-    from .booklet_verification import VerificationReport  # noqa: F401
+    from .booklet.verification import VerificationReport  # noqa: F401
 
 logger = logging.getLogger(__name__)
 
@@ -977,7 +977,7 @@ async def fill_coverage_gaps(
     semaphore: asyncio.Semaphore | None = None,
 ) -> StructuredNotes:
     """Compatibility entry point; coverage now uses the same per-node cap."""
-    from .booklet_verification import verify_and_repair
+    from .booklet.verification import verify_and_repair
 
     document = NormalizedDocument.from_source_text(source)
     plan = plan_from_document(document)
@@ -1844,7 +1844,7 @@ def effective_compile_max_chars(
     settings: Settings, *, mode: str = "full", presentation: bool = False
 ) -> int:
     """Editorial character ceiling; route dispatch also checks actual token budgets."""
-    from .booklet_synthesis import synthesis_schema
+    from .booklet.synthesis import synthesis_schema
 
     available_tokens = booklet_input_budget(
         settings, system=synthesis_system_prompt(), user_metadata="",
@@ -2169,7 +2169,7 @@ class SectionWriter:
         self._outline_topics = []
         raw_outline = dict(plan.metadata).get("global_outline")
         if raw_outline:
-            from .booklet_outline import validate_outline
+            from .booklet.outline import validate_outline
 
             artifact = json.loads(raw_outline)
             entries = artifact["units"]
@@ -2532,7 +2532,7 @@ async def synthesize_booklet(
     document: NormalizedDocument, router: SectionWriter,
 ) -> StructuredNotes:
     """Apply opt-in editorial edits to a deterministic booklet, not a rewrite."""
-    from .booklet_synthesis import synthesize_booklet as edit_booklet
+    from .booklet.synthesis import synthesize_booklet as edit_booklet
 
     return await edit_booklet(sections, plan, document, router)
 
@@ -2607,8 +2607,8 @@ async def _structure_booklet(
     if settings.note_llm_planner and "global_outline" not in dict(plan.metadata):
         # The outline is generated before any section requests. A malformed or
         # failed outline is not silently replaced with a different plan.
-        from .booklet_outline import generate_global_outline
-        from .note_planning import outline_to_plan
+        from .booklet.outline import generate_global_outline
+        from .booklet.planning import outline_to_plan
 
         outline = await generate_global_outline(normalized, plan, settings, session)
         artifact = {"outline": outline.outline, "units": [
@@ -2732,7 +2732,7 @@ async def _structure_booklet(
             logger.warning("section writer unexpected error topic=%s type=%s", unit.topic_id, type(exc).__name__)
             return writer.failure(source, unit, exc)
 
-    from .booklet_verification import verify_and_repair
+    from .booklet.verification import verify_and_repair
 
     async def finish_and_synthesize(draft: StructuredNotes, *, allow_repair: bool = True,
                                     max_repair_rounds: int | None = None) -> StructuredNotes:
@@ -2755,7 +2755,7 @@ async def _structure_booklet(
                 return True
             # A full but still provider-free scan catches omitted planned facts
             # that the compile can restore from its quoted source items.
-            from .booklet_verification import verify_booklet
+            from .booklet.verification import verify_booklet
 
             try:
                 report = await asyncio.to_thread(

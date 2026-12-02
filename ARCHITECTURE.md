@@ -27,8 +27,9 @@ Telegram ──► Telethon bot (long polling, one process)
    interface, wallet, support, referrals and admin. Every accepted source is
    registered as one `study_packs` row plus `study_assets` references, alongside
    the `library_items`/`submissions` rows the rest of the bot uses.
-2. **Document and booklet engine** (`gamas_bot/booklet/`, `notes*`,
-   `docx_export`, `notes_pdf`, `notes_typst`, `document/`) — one validated
+2. **Document and booklet engine** (`gamas_bot/booklet/` is the canonical
+   booklet package; `notes*`, `docx_export`, `notes_pdf`, `notes_typst` and
+   `document/` are the remaining generation/rendering modules) — one validated
    `StructuredNotes` model rendered to Word and PDF. The generation workflow,
    the source-coverage invariant, the limit taxonomy and the repair loop are
    documented in **[the booklet pipeline](docs/BOOKLET_PIPELINE.md)** (the
@@ -76,7 +77,11 @@ Two rules govern it:
    `[0, N]`; a measured gap fails the delivery explicitly.
 2. **The job layer contains no booklet-generation logic.** `gamas_bot/bot_jobs.py`
    calls `gamas_bot.booklet.pipeline.generate(...)`; the pipeline owns the
-   stages.
+   stages.  Generation is followed by `gamas_bot.booklet.pipeline.finalize(...)`,
+   the single render-boundary entry point: it normalizes the generated
+   structure, runs the final evidence/acceptance check and returns a
+   `FinalizedBooklet`.  The job layer only translates that result into job
+   metadata, user-facing notices, persistence and Telegram delivery.
 
 The limit taxonomy (SOURCE / MODEL REQUEST / MODEL OUTPUT / PACKING /
 DELIVERY / UI) is catalogued in `gamas_bot/booklet/limits.py` and documented in

@@ -158,7 +158,7 @@ it never handles only the first few. The default `1` is the historical
 single-pass behaviour (one repair pass, then a final verification), so provider
 usage is unchanged. Raise it (max `8`) when residual gaps are common; each
 extra round costs provider calls. The hard safety limit is
-`booklet_verification.MAX_REPAIR_ROUNDS`. If gaps remain after the rounds are
+`booklet.repair.MAX_REPAIR_ROUNDS`. If gaps remain after the rounds are
 exhausted, the pipeline fails explicitly instead of delivering an apparently
 complete booklet.
 

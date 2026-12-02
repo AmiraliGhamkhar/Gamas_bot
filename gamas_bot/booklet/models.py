@@ -39,7 +39,7 @@ except ImportError:  # pragma: no cover - the stdlib path is always available
     _orjson = None  # type: ignore[assignment]
 
 if TYPE_CHECKING:
-    from ..booklet_verification import VerificationReport
+    from .verification import VerificationReport
     from ..semantic_segments import SemanticRecovery
 
 logger = logging.getLogger(__name__)

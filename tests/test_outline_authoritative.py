@@ -17,7 +17,7 @@ import pytest
 
 from gamas_bot.booklet.coverage import build_coverage, notes_ranges
 from gamas_bot.document_model import NormalizedDocument, plan_from_document
-from gamas_bot.note_planning import build_deterministic_plan, outline_to_plan
+from gamas_bot.note_planning import outline_to_plan
 from gamas_bot.notes import SectionCheckpoint, structure_document
 from gamas_bot.semantic_segments import build_semantic_topics
 from tests.support import make_settings

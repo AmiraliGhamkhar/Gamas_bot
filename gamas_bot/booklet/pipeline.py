@@ -19,17 +19,21 @@ Responsibilities kept here (and *only* here):
 * routing the caller's ``source`` to the right structure function,
 * running the explicit **Final Coverage Verification** stage that fails
   explicitly when the canonical source is not fully covered,
-* running the explicit **Repair** loop (bounded by ``MAX_REPAIR_ROUNDS``),
+* running the explicit **Final Coverage Verification** and the **Repair**
+  stage (bounded by ``MAX_REPAIR_ROUNDS``),
 * producing a :class:`PipelineTrace` so every run is auditable.
+* finalizing already-generated booklets at the render boundary, so callers
+  never re-implement structural normalization or final acceptance.
 
 It does **not** re-implement section writing, synthesis or verification.
 """
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any
 
 from .coverage import (
     CoverageSummary,
@@ -40,6 +44,8 @@ from .coverage import (
 from .outline import plan_from_metadata
 from .verification import VerificationAnswer, diagnose
 
+logger = logging.getLogger(__name__)
+
 if TYPE_CHECKING:
     from aiohttp import ClientSession
 
@@ -49,7 +55,7 @@ if TYPE_CHECKING:
 
     from .completeness import BookletCompleteness
 
-__all__ = ["PipelineStage", "PipelineTrace", "generate"]
+__all__ = ["PipelineStage", "PipelineTrace", "finalize", "generate"]
 
 
 class PipelineStage(str, Enum):
@@ -128,12 +134,6 @@ class PipelineTrace:
             "final_stage": self.final_stage,
             "failure": self.failure,
         }
-
-
-class _GenerateLike(Protocol):
-    """Minimal structural type for the ``session`` parameter."""
-
-    ...
 
 
 async def generate(
@@ -317,3 +317,91 @@ async def generate(
     trace.repaired = answer.repaired_sections and answer.passed or getattr(notes, "quality_state", None) == "REPAIRED"
     trace.recovered = getattr(notes, "quality_state", None) == "RECOVERED"
     return notes
+
+
+
+@dataclass(frozen=True, slots=True)
+class FinalizedBooklet:
+    """The render-ready result of the pipeline's final boundary.
+
+    ``notes`` is ``None`` when the booklet must not be rendered.  Callers use
+    ``failure`` to preserve their existing user-facing messages; the pipeline
+    never decides how a job reports the outcome.
+    """
+
+    notes: "StructuredNotes | None"
+    failure: str | None = None
+    quality_state: str | None = None
+
+
+def finalize(
+    notes: "StructuredNotes",
+    source: str,
+    *,
+    settings: "Settings | None" = None,
+    mode: str = "full",
+    stage: str = "render_boundary",
+    allow_incomplete: bool = True,
+    verify: bool = True,
+) -> FinalizedBooklet:
+    """Normalize and validate an already-generated booklet for delivery.
+
+    This is the canonical finalization boundary.  It owns the mandatory
+    structural normalization, the optional source evidence gate and the final
+    acceptance check that the job layer used to run inline before rendering.
+    It accepts the existing notes and the canonical source text; it never
+    re-generates, re-plans, merges, or calls a provider.
+
+    ``verify=False`` performs only the deterministic structural normalization
+    used immediately after generation.  The render boundary calls the default
+    ``verify=True`` so the evidence gate and mandatory render structure are
+    enforced exactly once, in the pipeline, before any artifact is produced.
+
+    A missing/blank source is a distinct condition: structural normalization
+    still runs, but the evidence gate cannot be evaluated.  That condition is
+    reported through the returned result instead of being silently treated as
+    a failure, matching the job layer's historical degradation behavior.
+
+    The function raises nothing for an invalid booklet: the result's
+    ``failure`` is ``"structure"`` and ``notes`` is ``None`` so the caller can
+    map it to its existing failure metadata and notices.
+    """
+    from gamas_bot.notes import (
+        NoteQualityError,
+        StructuringError,
+        enforce_final_acceptance,
+        ensure_structured_booklet,
+        gate_notes,
+        structurally_valid_booklet,
+    )
+
+    try:
+        finalized = ensure_structured_booklet(notes, source)
+        if verify:
+            if (
+                finalized.verification_report is None
+                and settings is not None
+                and bool(getattr(settings, "note_strict_grounding", False))
+            ):
+                if source.strip():
+                    finalized, report = gate_notes(
+                        finalized, source, strict=True, mode=mode
+                    )
+                    finalized = enforce_final_acceptance(
+                        finalized,
+                        report,
+                        mode=mode,
+                        stage=stage,
+                        allow_incomplete=allow_incomplete,
+                    )
+                # A blank source cannot be evidence-gated.  The caller owns
+                # the degraded-quality marker for that condition.
+            if not structurally_valid_booklet(finalized):
+                raise StructuringError("booklet structure is invalid")
+    except (NoteQualityError, StructuringError):
+        return FinalizedBooklet(notes=None, failure="structure")
+
+    return FinalizedBooklet(
+        notes=finalized,
+        quality_state=getattr(finalized, "quality_state", "VERIFIED"),
+    )

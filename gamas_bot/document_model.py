@@ -946,7 +946,7 @@ def plan_from_document(
     document: NormalizedDocument, *, depth: str = DEFAULT_PLAN_DEPTH
 ) -> ContentPlan:
     """Build and validate the canonical plan without a model request."""
-    from .note_planning import build_deterministic_plan
+    from .booklet.planning import build_deterministic_plan
 
     return build_deterministic_plan(document, depth=depth)
 
