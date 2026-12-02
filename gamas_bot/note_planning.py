@@ -11,13 +11,14 @@ import json
 import logging
 import re
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Sequence
 
 from .booklet_telemetry import record_call
 from .document_model import (
     DEFAULT_PLAN_DEPTH,
     PLAN_DEPTHS,
     PLAN_SCHEMA_VERSION,
+    _PLAN_DIMENSIONS,
     ContentPlan,
     NormalizedDocument,
     PlanTopic,
@@ -25,6 +26,7 @@ from .document_model import (
     SourceRange,
 )
 from .notes_evidence import extract_number_occurrences, extract_term_occurrences
+from .semantic_segments import SemanticUnit
 from .textnorm import normalize_for_compare
 from .transcript import sentence_spans, starts_a_topic
 
@@ -270,6 +272,121 @@ def _assemble(
 def build_deterministic_plan(document: NormalizedDocument, *, depth: str = DEFAULT_PLAN_DEPTH) -> ContentPlan:
     blocks = document.source_blocks
     return _assemble(document, blocks, _boundaries(document, blocks), depth=depth if depth in PLAN_DEPTHS else DEFAULT_PLAN_DEPTH)
+
+
+def outline_to_plan(
+    outline: dict[str, Any],
+    units: Sequence[SemanticUnit],
+    document: NormalizedDocument,
+    base_plan: ContentPlan,
+) -> ContentPlan:
+    """Build the authoritative ``ContentPlan`` from a validated global outline.
+
+    The outline's chapters and topics become the plan's topics, so every
+    downstream stage (semantic segmentation, section writing, verification and
+    synthesis) follows the outline instead of the deterministic plan that was
+    only used to seed outline generation. Source coverage and provenance are
+    preserved exactly: each source block appears once, in order, under the
+    outline topic whose ``source_unit_ids`` reference its source unit.
+
+    The outline is authoritative for structure (chapters/topics), expected
+    content (description), terminology and key concepts (``key_terms``),
+    important details (``important_numbers``), topic dependencies and source
+    ranges. Source-grounded signals are reused (not re-invented) for
+    ``important_facts`` and ``required_dimensions`` so the canonical plan
+    invariants stay satisfiable: a dimension is only required when the field it
+    maps to is non-empty, and a formula/definition dimension is only required
+    when the source actually contains that fact.
+
+    Raises ``ValueError`` (via :meth:`ContentPlan.validate`) if the outline is
+    incomplete or inconsistent with the source, so a bad outline never reaches
+    generation.
+    """
+    blocks = document.source_blocks
+    block_by_id = {block.id: block for block in blocks}
+    document_units = {unit.unit_id: unit for unit in document.units}
+    # Each outline source-unit id maps back to the exact blocks it spans. The
+    # outline partitions these units in order, so every block is reached once.
+    unit_by_id: dict[str, SemanticUnit] = {
+        f"u{unit.source_range.start_offset}-{unit.source_range.end_offset}": unit for unit in units
+    }
+    depth = base_plan.topics[0].depth if base_plan.topics else DEFAULT_PLAN_DEPTH
+    topics: list[PlanTopic] = []
+    seen_content: dict[bytes, str] = {}
+    seen_titles: dict[str, str] = {}
+    for chapter in outline["chapters"]:
+        # The first topic of a chapter is the chapter root (parent_id=None);
+        # its siblings parent back to it so synthesis' parent-chain grouping
+        # reproduces the outline's chapter boundaries without a paid empty
+        # chapter topic that would consume source blocks.
+        chapter_root: str | None = None
+        for item in chapter["topics"]:
+            group: list[SourceBlock] = []
+            for ref in item["source_unit_ids"]:
+                unit = unit_by_id.get(ref)
+                if unit is None:
+                    raise ValueError(f"outline topic {item['id']} references unknown source unit {ref}")
+                for block_id in unit.source_range.block_ids:
+                    block = block_by_id.get(block_id)
+                    if block is None:
+                        raise ValueError(f"outline source unit {ref} references unknown block {block_id}")
+                    if not group or group[-1] is not block:
+                        group.append(block)
+            facts, terms, numbers, dimensions = _signals(tuple(group))
+            # The outline's terminology and important details are authoritative
+            # and merged with source-grounded evidence so neither is lost.
+            critical_terms = tuple(dict.fromkeys((*item["key_terms"], *terms)))
+            important_numbers = tuple(dict.fromkeys((*item["important_numbers"], *numbers)))
+            important_facts = facts
+            description = item["description"]
+            # A dimension is required only when its mapped field is populated.
+            # This keeps every required dimension satisfiable for verification
+            # while still honouring outline-declared dimensions where possible.
+            satisfied = set(dimensions)
+            field_values = {
+                "important_numbers": important_numbers,
+                "critical_terms": critical_terms,
+                "important_facts": important_facts,
+                "description": description,
+            }
+            for dimension in item["required_dimensions"]:
+                field = _PLAN_DIMENSIONS.get(dimension)
+                if field and field_values.get(field):
+                    satisfied.add(dimension)
+            required_dimensions = tuple(sorted(satisfied))
+            topic_id = item["id"]
+            source_ranges = tuple(
+                SourceRange(block.start_offset, block.end_offset, (block.id,)) for block in group
+            )
+            unit_ids = tuple(block.id for block in group)
+            locators = tuple(dict.fromkeys(
+                document_units[block_id].locator for block_id in unit_ids
+                if document_units[block_id].locator
+            ))
+            digest = hashlib.sha256(
+                "".join(block.text for block in group).strip().encode("utf-8", errors="surrogatepass")
+            ).digest()
+            comparable = normalize_for_compare(_SLIDE_LABEL.sub("", item["title"]))
+            topics.append(PlanTopic(
+                topic_id=topic_id, title=item["title"], description=description,
+                parent_id=chapter_root, purpose="source coverage", unit_ids=unit_ids,
+                locators=locators, concepts=critical_terms, depth=depth,
+                depends_on=tuple(item["dependencies"]), source_ranges=source_ranges,
+                important_facts=important_facts, critical_terms=critical_terms,
+                important_numbers=important_numbers, required_dimensions=required_dimensions,
+                duplicate_of=seen_content.get(digest), repeated_title_of=seen_titles.get(comparable),
+            ))
+            chapter_root = chapter_root or topic_id
+            seen_content.setdefault(digest, topic_id)
+            if comparable:
+                seen_titles.setdefault(comparable, topic_id)
+    return ContentPlan(
+        document_id=document.stable_id, language=document.language, topics=tuple(topics),
+        title=base_plan.title, document_summary=base_plan.document_summary,
+        global_terminology=base_plan.global_terminology,
+        coverage_requirements=tuple(block.id for block in blocks),
+        planner="llm", schema_version=PLAN_SCHEMA_VERSION, metadata=base_plan.metadata,
+    ).validate(document)
 
 
 def _parse_window(payload: object, boundary: _Boundary, blocks: tuple[SourceBlock, ...]) -> list[_Boundary]:
