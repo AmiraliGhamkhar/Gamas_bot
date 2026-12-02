@@ -200,7 +200,7 @@ payment confirmation and receipts, referrals, support tickets, admin commands,
 the database, the API, background jobs, STT and booklet generation are untouched
 and still reachable through their callbacks and the Mini App. Flashcards stay
 absent from every user-facing surface. `WEBAPP_URL` is documented in
-`.env.example` and `docs/DEPLOY_MINIAPP.md` (empty = no menu button, never a dead
+`.env.example` and `docs/DEPLOYMENT.md` (empty = no menu button, never a dead
 link).
 
 **The Explore bank is 200 distinct questions (migration 042).** The seed "bank"

@@ -159,10 +159,6 @@ def _combine_sections(first: NoteSection, second: NoteSection) -> NoteSection:
         ),
     )
 
-_LITERAL_CONT_PREFIX = re.compile(r"^(?:ادامه[ٔ‌ی]*|دنباله[ٔ‌ی]*|continued|cont\.)(?=[\s:：،—-]|$)[\s:：،—-]*", re.I)
-
-_LITERAL_CONT_SUFFIX = re.compile(r"\s*[(«](?:ادامه|دنباله|continued|cont\.)[)»]$", re.I)
-
 def _literal_continuation_title(text: str) -> str:
     return _LITERAL_CONT_SUFFIX.sub("", _LITERAL_CONT_PREFIX.sub("", _literal_key(text)))
 
@@ -242,8 +238,6 @@ def _merge_sections(sections: list[NoteSection], conflicts: list[MergeConflict])
         else:
             merged.append(section)
     return tuple(merged)
-
-_SYNTHESIS_NUMBER = re.compile(r"(?<![\w.])[+−-]?\d+(?:[.٫]\d+)?(?![\d.])")
 
 def _section_reference(section: NoteSection, position: int) -> str:
     return section.section_id or f"@position:{position}"

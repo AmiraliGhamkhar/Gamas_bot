@@ -115,11 +115,7 @@ pipeline and is never a booklet component; processing diagnostics are not render
 stays editable and navigable, RTL is declared through `w:bidi`/`w:bidiVisual`,
 tables repeat their header row, and the footer carries a real `PAGE` field.
 
-**PDF** — `build_notes_pdf(notes, meta=…)`: ReportLab, drawing the same
-components on the same A4 frame with an invariant canvas (frame, header brand,
-footer plate, page number). ReportLab has no BiDi engine and no contextual
-shaping, so every line is wrapped logically, shaped once, then drawn — never
-reversed as a string trick.
+**PDF** — `gamas_bot/notes_pdf.py::build_notes_pdf(notes, meta=…, engine="typst")`: Typst by default, drawing the same components on the same A4 frame with an invariant canvas (frame, header brand, footer plate, page number). If Typst is unavailable or fails, it automatically falls back to the ReportLab backend (`_build_notes_pdf_reportlab`, selected via `engine="reportlab"` or `NOTE_PDF_ENGINE=reportlab`). Neither engine has a BiDi engine or contextual shaping, so every line is wrapped logically, shaped once, then drawn — never reversed as a string trick.
 
 Both consume one theme, one component vocabulary and one asset manifest, which
 is what keeps them visually aligned.

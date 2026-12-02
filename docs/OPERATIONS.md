@@ -130,8 +130,8 @@ version.
 
 ## Updates
 
-Follow [Windows step 7](WINDOWS.md#7-update) or
-[cPanel step 6](CPANEL.md#6-update-safely). Migrations run at startup; there is no
+Follow the safe-update flow in [Deployment](DEPLOYMENT.md#update-safely).
+Migrations run at startup; there is no
 separate migration command. Update code and data together — a downgrade needs
 both.
 

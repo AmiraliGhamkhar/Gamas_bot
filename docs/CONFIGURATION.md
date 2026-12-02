@@ -20,7 +20,7 @@ in the bot's inline keyboards.
 
 The Mini App is served by the same Passenger application at `/app`, so its
 JSON calls are relative (`/api/v1/*`) and never carry a host or a credential.
-Deployment steps are in [Mini App deployment](DEPLOY_MINIAPP.md).
+Deployment steps are in [Deployment](DEPLOYMENT.md).
 
 ## Subscription plans
 
