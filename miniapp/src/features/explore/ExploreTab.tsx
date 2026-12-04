@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../../api";
 import { toFa } from "../../lib/format";
 import { haptic } from "../../lib/telegram";
@@ -32,32 +32,15 @@ export function ExploreTab({ onReward }: { onReward: () => void }) {
   const [answeredCount, setAnsweredCount] = useState(0);
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const sentinelRef = useRef<HTMLDivElement | null>(null);
-  // Height of one snap viewport. Measured rather than guessed: the header, the
-  // Telegram safe area and the fixed tab bar all change it, and a card that
-  // overflows the snap point makes the feed feel broken.
-  const [cardHeight, setCardHeight] = useState<number | null>(null);
+  // Keep every Explore state (loading, error, empty, populated) inside the
+  // same viewport-sized work area above the fixed bottom navigation.
+  const viewportClass =
+    "flex h-[calc(100dvh-68px-env(safe-area-inset-bottom,0px))] w-full flex-col overflow-x-hidden pt-[env(safe-area-inset-top,0px)]";
   // Questions whose engagement event has already been sent this session.
   const reported = useRef<Set<number>>(new Set());
 
   const items = feed.items;
   const { loadMore } = feed;
-
-  useLayoutEffect(() => {
-    const surface = scrollerRef.current;
-    if (!surface || typeof window === "undefined") return;
-    const measure = () => {
-      const top = surface.getBoundingClientRect().top;
-      // 96px keeps the last card clear of the fixed bottom navigation.
-      setCardHeight(Math.max(320, Math.round(window.innerHeight - top - 96)));
-    };
-    measure();
-    window.addEventListener("resize", measure);
-    window.addEventListener("orientationchange", measure);
-    return () => {
-      window.removeEventListener("resize", measure);
-      window.removeEventListener("orientationchange", measure);
-    };
-  }, []);
 
   // Prefetch: watch a sentinel a few cards before the end. When it enters the
   // viewport (or nears it), ask for the next page. `loadMore` refuses to run
@@ -129,7 +112,7 @@ export function ExploreTab({ onReward }: { onReward: () => void }) {
 
   if (feed.loading && items.length === 0) {
     return (
-      <div className="space-y-4 px-4 pt-4">
+      <div data-testid="explore-screen" className={`${viewportClass} space-y-4 px-4 pt-4`}>
         <ScreenHeader title="اکسپلور" subtitle="فید پیوستهٔ سؤال‌های علوم پزشکی." />
         <ListSkeleton rows={3} />
       </div>
@@ -138,7 +121,7 @@ export function ExploreTab({ onReward }: { onReward: () => void }) {
 
   if (feed.error && items.length === 0) {
     return (
-      <div className="space-y-4 px-4 pt-4">
+      <div data-testid="explore-screen" className={`${viewportClass} space-y-4 px-4 pt-4`}>
         <ScreenHeader title="اکسپلور" />
         <ErrorState message={feed.error} onRetry={feed.loadMore} />
       </div>
@@ -147,7 +130,7 @@ export function ExploreTab({ onReward }: { onReward: () => void }) {
 
   if (!feed.loading && items.length === 0) {
     return (
-      <div className="space-y-4 px-4 pt-4">
+      <div data-testid="explore-screen" className={`${viewportClass} space-y-4 px-4 pt-4`}>
         <ScreenHeader
           title="اکسپلور"
           subtitle="سؤال‌های دانشگاهی علوم پزشکی با منبع علمی معتبر."
@@ -167,7 +150,7 @@ export function ExploreTab({ onReward }: { onReward: () => void }) {
   }
 
   return (
-    <div className="flex h-[calc(100dvh-68px-env(safe-area-inset-bottom,0px))] w-full flex-col overflow-x-hidden pt-[env(safe-area-inset-top,0px)]">
+    <div data-testid="explore-screen" className={viewportClass}>
       <div className="px-4 pt-3">
         <ScreenHeader
           title="اکسپلور"
@@ -193,7 +176,6 @@ export function ExploreTab({ onReward }: { onReward: () => void }) {
         tabIndex={0}
         aria-label="فید سؤال‌های اکسپلور"
         className="no-scrollbar min-h-0 flex-1 snap-y snap-mandatory overflow-y-auto overscroll-contain px-3 sm:px-5"
-        style={cardHeight ? { height: `${cardHeight}px` } : undefined}
       >
         {items.map((item, index) => (
           <div

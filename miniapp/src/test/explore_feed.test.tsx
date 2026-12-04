@@ -76,6 +76,9 @@ describe("Explore continuous feed", () => {
     expect(await screen.findByText("پرسش نخست چیست؟")).toBeTruthy();
     expect(screen.getByText("پرسش دوم چیست؟")).toBeTruthy();
     expect(screen.getByText("پرسش سوم چیست؟")).toBeTruthy();
+    const screenRoot = screen.getByTestId("explore-screen");
+    expect(screenRoot.className).toContain("h-[calc(100dvh-68px-env(safe-area-inset-bottom,0px))]");
+    expect(screenRoot.className).toContain("pt-[env(safe-area-inset-top,0px)]");
     // The feed is one scroll container with snap points, not one card at a time.
     const surface = screen.getByTestId("explore-feed");
     expect(surface.className).toContain("snap-y");
@@ -191,6 +194,7 @@ describe("Explore continuous feed", () => {
     installFetch(() => Response.json({ items: [], next_cursor: "", has_more: false }));
     render(<ExploreTab onReward={() => undefined} />);
     expect(await screen.findByText("فعلاً سؤالی برای نمایش نیست")).toBeTruthy();
+    expect(screen.getByTestId("explore-screen").className).toContain("h-[calc(100dvh-");
   });
 
   it("starts the load with a bounded first page", async () => {
