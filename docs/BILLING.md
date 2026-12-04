@@ -57,15 +57,17 @@ syncs do not deactivate unrelated plans.
 - Failure/restart recovery uses a saved non-empty transcript to distinguish
   `partial` from `failed`; a billing settlement or `delivered_at` timestamp by
   itself is not evidence that transcript content was persisted.
-- PowerPoint charges the source narration, not inserted silence. A deck without
-  narration is free.
+- PowerPoint with narration charges its measured source audio duration, not
+  inserted silence. If it has no narration and a booklet is generated, the flat
+  10-minute non-audio booklet tariff applies; slide-text extraction alone is free.
 
-## Learning charges
+## Learning and booklet charges
 
 | Action | Default cost |
 | --- | --- |
 | Quiz, 5 / 10 / 20 questions | 5 / 10 / 20 minutes (`QUIZ_COST_SECONDS_PER_QUESTION=60`) |
-| Office and document notes/exports | free to users; provider calls cost the operator |
+| Document/Office booklet generation without audio | 10 minutes per successful build |
+| Document extraction and ordinary Office exports | Free |
 
 Quiz admission and charging are implemented in the quiz session flow. The
 historical flashcard/deck tables remain for database compatibility and data
@@ -100,6 +102,15 @@ non-expiring**; otherwise it inherits the earliest expiry of the contributing
 lots, compared as UTC instants. Refunds require the original debit — an
 untraceable refund is refused, and a failed refund stays recoverable rather than
 being reported as success.
+
+## Non-audio booklet generation
+
+A document-note build (full or compact), raw-text booklet, Free Office booklet,
+or presentation booklet without narration reserves **600 seconds** before note
+synthesis. The hold is settled only after the generated files are delivered; a
+failed build or delivery releases it. Unlimited accounts remain uncharged.
+Extracting/previewing a PDF or Word file and creating ordinary Office exports
+remain free. Audio-bearing jobs keep their measured audio-duration tariff.
 
 ## Referrals
 

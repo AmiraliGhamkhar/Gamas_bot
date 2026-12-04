@@ -775,7 +775,7 @@ class NoteGenerationDeliveryTests(BotPipelineTestCase):
             def post(self, url, **kwargs):
                 if url.endswith("/chat/completions") and "api.avalai.ir" in url:
                     self.llm_calls.append({"url": url, **kwargs})
-                    return _FakeAsyncContext(_FakeAsyncResponse(503, {"error": {"message": "unavailable"}}))
+                    return _FakeAsyncContext(_FakeAsyncResponse(429, {"error": {"message": "rate limited", "code": "rate_limit_exceeded"}}))
                 return super().post(url, **kwargs)
 
         session = RetryAndFallbackSession(
@@ -822,9 +822,9 @@ class NoteGenerationDeliveryTests(BotPipelineTestCase):
         )
         keypoints = await self.bot.db.transcription(submission)
         self.assertIn("جزوهٔ آزمون", str((keypoints or {}).get("notes_json")))
-        self.assertEqual(len(session.llm_calls), 3)
-        self.assertTrue(all("api.avalai.ir" in call["url"] for call in session.llm_calls[:2]))
-        self.assertIn("openrouter.ai", session.llm_calls[2]["url"])
+        self.assertEqual(len(session.llm_calls), 2)
+        self.assertIn("api.avalai.ir", session.llm_calls[0]["url"])
+        self.assertIn("openrouter.ai", session.llm_calls[1]["url"])
         self.assertEqual(job.state, "completed")
 
         row = await self.db.submission(submission)
@@ -1088,7 +1088,27 @@ class PresentationPromptTests(BotPipelineTestCase):
         )
         audio = Path(self._tmp.name) / "narration.wav"
         audio.write_bytes(wav_bytes(duration=0.2))
-        session = _LlmOnlySession(sample_notes_json("جزوهٔ ارائه"))
+        class PresentationSession(_LlmOnlySession):
+            def post(self, url, **kwargs):
+                user = kwargs["json"]["messages"][1]["content"]
+                if "## متن اسلایدها" in user:
+                    section = {
+                        "heading": "شبکهٔ عصبی",
+                        "paragraphs": [
+                            "شبکهٔ عصبی دارای لایهٔ ورودی و لایهٔ پنهان است. توضیح تکمیلی."
+                        ],
+                    }
+                else:
+                    section = {
+                        "heading": "گفتار دربارهٔ شبکهٔ عصبی",
+                        "paragraphs": ["امروز درباره شبکهٔ عصبی صحبت شد."],
+                    }
+                self.payload = {"choices": [{"message": {"content": json.dumps({
+                    "title": "جزوهٔ ارائه", "sections": [section],
+                }, ensure_ascii=False)}}]}
+                return super().post(url, **kwargs)
+
+        session = PresentationSession("{}")
         self.bot._http_session = lambda: session  # type: ignore[method-assign]
 
         async def fake_prepare(_content, _workdir, _settings, *, skipped_out=None):
@@ -1120,7 +1140,8 @@ class PresentationPromptTests(BotPipelineTestCase):
         fake_probe.assert_not_awaited()
         structuring = self._structuring_calls(session)
         # Unaligned narration is its own semantic unit, not evidence assigned
-        # to the slide. Both units still produce a single completed booklet.
+        # to the slide. The deliberately compact provider reply is still
+        # delivered, while the quality gate may mark it partial.
         self.assertEqual(len(structuring), 2)
         self.assertLessEqual(len(self._review_plan_calls(session)), 1)
         bodies = [call["json"]["messages"][1]["content"].rsplit("\n\nموضوع همین بخش:", 1)[0]
@@ -1135,7 +1156,7 @@ class PresentationPromptTests(BotPipelineTestCase):
         self.assertTrue(narration.rstrip().endswith("امروز درباره شبکهٔ عصبی صحبت شد"))
         row = await self.db.submission(submission)
         assert row is not None
-        self.assertEqual(row.status, "done")
+        self.assertEqual(row.status, "partial")
         self.assertAlmostEqual(row.duration_seconds, 10.0, delta=0.01)
         charges = await self.db.db.execute_fetchall(
             "SELECT seconds FROM ledger WHERE user_id = ? AND kind = 'debit' AND note = ?",
@@ -2020,7 +2041,7 @@ class ProgressiveBookletTests(BotPipelineTestCase):
 
         async def fake_structure(
             _text, _settings, _session, *, mode, on_merged=None, on_stage=None,
-            on_incomplete=None,
+            on_incomplete=None, **_kwargs,
         ):
             captured["on_merged"] = on_merged
             return StructuredNotes.from_payload(json.loads(sample_notes_json()))

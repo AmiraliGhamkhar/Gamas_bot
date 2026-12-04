@@ -35,7 +35,7 @@ const ROUTES: Record<string, unknown> = {
   "/api/v1/me": ME,
   "/api/v1/me/plan": PLAN,
   "/api/v1/plans": PLANS,
-  "/api/v1/me/referrals": { invited_count: 0 },
+  "/api/v1/me/referrals": { invited_count: 0, referral_code: "ABCD2345" },
   "/api/v1/me/payments": { payments: [] },
   "/api/v1/me/subscription": { required_channel: null, channel_url: null, required: false },
   "/api/v1/rewards/catalog": CATALOG,

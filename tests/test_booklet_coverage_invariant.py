@@ -250,10 +250,11 @@ class TestEndToEndCoverage:
 
         answer = diagnose(result, document, plan, source_text=text)
         assert answer.source_processed is True
-        # The intentionally minimal provider emits one generic section for
-        # several planned topics. Verification must report that assignment gap
-        # while independently confirming complete source-range processing.
-        assert answer.all_planned_sections_generated is False
+        # Each exact source range is generated and provenance assigns the
+        # resulting section to its planned topic, even though the provider uses
+        # the same generic prose. Assignment coverage is independent from the
+        # separate detail-completeness verdict below.
+        assert answer.all_planned_sections_generated is True
         assert answer.sections_cover_assigned_ranges is True
         assert answer.uncovered_ranges == []
         assert isinstance(answer.failed_sections, list)

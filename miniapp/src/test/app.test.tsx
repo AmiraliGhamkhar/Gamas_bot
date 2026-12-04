@@ -58,7 +58,7 @@ const ROUTES: Record<string, unknown> = {
   "/api/v1/me": ME,
   "/api/v1/me/plan": PLAN,
   "/api/v1/plans": PLANS,
-  "/api/v1/me/referrals": { invited_count: 3 },
+  "/api/v1/me/referrals": { invited_count: 3, referral_code: "ABCD2345" },
   "/api/v1/me/payments": {
     payments: [
       {
@@ -197,6 +197,7 @@ function signIn() {
     WebApp: {
       initData: "auth_date=1&hash=stub",
       initDataUnsafe: { user: { first_name: "سارا", username: "sara" } },
+      openTelegramLink: vi.fn(),
     },
   };
 }
@@ -240,6 +241,39 @@ describe("Gamas Mini App shell", () => {
     expect(within(account).getAllByText("۸۹٬۰۰۰ تومان").length).toBeGreaterThan(0);
     expect(await within(account).findByText("تأییدشده")).toBeTruthy();
     expect(await within(account).findByText("۳")).toBeTruthy();
+  });
+
+  it("routes purchase, support and referral actions to the configured bot", async () => {
+    installFetch();
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByRole("tab", { name: "حساب من" });
+    await user.click(tab("حساب من"));
+    const account = screen.getByRole("tabpanel", { name: "حساب من" });
+
+    await user.click(within(account).getByText("پشتیبانی در ربات"));
+    const openTelegramLink = (
+      window as unknown as { Telegram: { WebApp: { openTelegramLink: ReturnType<typeof vi.fn> } } }
+    ).Telegram.WebApp.openTelegramLink;
+    expect(openTelegramLink).toHaveBeenLastCalledWith(
+      "https://t.me/GamasBot?start=support",
+    );
+
+    await user.click(within(account).getByText("کیف پول"));
+    expect(await within(account).findByText("https://t.me/GamasBot?start=ref_ABCD2345")).toBeTruthy();
+    await user.click(within(account).getByRole("button", { name: "خرید در ربات" }));
+    expect(openTelegramLink).toHaveBeenLastCalledWith(
+      "https://t.me/GamasBot?start=buy",
+    );
+    await user.click(within(account).getByRole("button", { name: "اشتراک‌گذاری" }));
+    expect(openTelegramLink).toHaveBeenLastCalledWith(
+      expect.stringContaining("https://t.me/share/url?"),
+    );
+    const lastCall = openTelegramLink.mock.calls[openTelegramLink.mock.calls.length - 1];
+    const sharedUrl = new URL(lastCall?.[0] as string);
+    expect(sharedUrl.searchParams.get("url")).toBe(
+      "https://t.me/GamasBot?start=ref_ABCD2345",
+    );
   });
 
   it("lists study packs, opens a pack and reaches Review from it", async () => {

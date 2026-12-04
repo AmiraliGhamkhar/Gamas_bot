@@ -71,8 +71,10 @@ export function AccountTab({
   const displayName =
     [tgUser.first_name, tgUser.last_name].filter(Boolean).join(" ") || "دانش‌آموز گاماس";
   const initial = displayName.trim().slice(0, 1) || "گ";
-  const botUsername = me.bot_username || "Gamas_jozveh_bot";
-  const inviteLink = `https://t.me/${botUsername}?start=ref_${me.user_id}`;
+  const botUsername = (me.bot_username || "Gamas_jozveh_bot").replace(/^@/, "");
+  const inviteLink = refs.data?.referral_code
+    ? `https://t.me/${botUsername}?start=ref_${refs.data.referral_code}`
+    : "";
 
   const options = plans.data?.plans ?? [];
   const chosenPlan: PlanOption | null = useMemo(() => {
@@ -513,15 +515,16 @@ export function AccountTab({
               <div className="space-y-2">
                 <p
                   className="truncate rounded-field bg-surface2 px-3 py-2 text-[11px] text-faint"
-                  dir="ltr"
+                  dir={inviteLink ? "ltr" : "rtl"}
                 >
-                  {inviteLink}
+                  {inviteLink || (refs.loading ? "در حال ساخت لینک دعوت…" : "لینک دعوت در دسترس نیست.")}
                 </p>
                 <div className="flex gap-2">
                   <Button
                     block
                     icon="copy"
-                    onClick={() => copy(inviteLink, "invite")}
+                    disabled={!inviteLink}
+                    onClick={() => inviteLink && copy(inviteLink, "invite")}
                     aria-label="کپی لینک دعوت"
                   >
                     {copied === "invite" ? "کپی شد" : "کپی لینک"}
@@ -530,7 +533,9 @@ export function AccountTab({
                     block
                     variant="primary"
                     icon="share"
+                    disabled={!inviteLink}
                     onClick={() => {
+                      if (!inviteLink) return;
                       haptic("tap");
                       shareLink(inviteLink, "به گاماس بپیوند؛ جزوه و مرور هوشمند درس‌ها");
                     }}

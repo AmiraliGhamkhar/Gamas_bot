@@ -2252,13 +2252,8 @@ class SectionWriter:
                        unit.source_range.start_offset, unit.source_range.end_offset,
                        "FALLBACK" if recovered is not None else "FAILED", failure.error_type)
         if recovered is None:
-            if self.checkpoint is not None:
-                self.checkpoint.record_event(
-                    stage="generated_sections", event="section_generation_failed", status="failed",
-                    unit_id=unit.unit_id, topic_ids=unit.covered_topic_ids,
-                    source_range=(unit.source_range.start_offset, unit.source_range.end_offset),
-                    source_block_ids=unit.source_range.block_ids, reason=failure.error_type,
-                )
+            # The provider-failure branch records its failure before checkpoint
+            # persistence; avoid appending a duplicate post-persist lineage event.
             raise SectionGenerationError((failure,), self.checkpoint) from exc
         if unit.title and recovered.sections and recovered.sections[0].heading.startswith("بخش "):
             recovered = replace(

@@ -525,6 +525,7 @@ def make_settings(**overrides) -> Settings:
         note_chunk_chars=64000,
         note_concurrency=2,
         note_compile=True,
+        note_global_outline=False,
         note_compile_max_chars=0,
         note_reasoning_effort="",
         note_strict_grounding=False,

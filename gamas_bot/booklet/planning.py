@@ -364,16 +364,34 @@ async def maybe_refine_plan(
 async def build_content_plan(
     document: NormalizedDocument, settings: Settings, session: aiohttp.ClientSession,
     *, lineage_events: list[dict[str, Any]] | None = None,
+    use_global_outline: bool = False,
 ) -> ContentPlan:
-    """Source-grounded plan: extractive partition of the full source, never a summary.
+    """Build one source-grounded plan, optionally through the global outline.
 
-    The Global Outline is not the generation plan. Deterministic block coverage
-    is authoritative so topics present in any chunk cannot be dropped. An
-    optional local LLM refine (``note_llm_planner``) may split weak windows
-    without inventing topics or discarding blocks.
+    The pipeline opts into the validated provider outline as its canonical
+    artifact. Standalone legacy structuring keeps deterministic planning and
+    its separately opt-in local refinement, avoiding an extra provider call in
+    callers that only requested section generation.
     """
-    plan = await asyncio.to_thread(build_deterministic_plan, document)
-    plan = await maybe_refine_plan(plan, document, settings, session)
+    if use_global_outline:
+        from .outline import generate_global_outline
+
+        try:
+            plan = await generate_global_outline(
+                document, settings, session, lineage_events=lineage_events,
+            )
+        except Exception as exc:  # noqa: BLE001 - planning failure has a safe source-derived fallback
+            logger.warning("global booklet outline unavailable; using deterministic plan error=%s",
+                           type(exc).__name__)
+            plan = await asyncio.to_thread(build_deterministic_plan, document)
+            if lineage_events is not None:
+                record_lineage_event(
+                    lineage_events, stage="global_outline", event="outline_result", status="fallback",
+                    reason=type(exc).__name__,
+                )
+    else:
+        plan = await asyncio.to_thread(build_deterministic_plan, document)
+        plan = await maybe_refine_plan(plan, document, settings, session)
     plan.validate(document)
     if lineage_events is not None:
         record_lineage_event(

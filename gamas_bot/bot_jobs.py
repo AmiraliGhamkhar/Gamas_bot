@@ -26,7 +26,7 @@ from . import texts
 from .artifact_validation import validate_docx_artifact, validate_pdf_artifact
 from .bot_deps import deps_for
 from .booklet.telemetry import enter_job_scope, exit_job_scope
-from .bot_ui import ACTIVE_LIMIT_MESSAGE
+from .bot_ui import ACTIVE_LIMIT_MESSAGE, BOOKLET_BUILD_CREDIT_SECONDS
 from .db import InsufficientBalanceError, TooManyActiveJobsError
 from .db_study_packs import (
     ASSET_KIND_DOCX,
@@ -640,8 +640,23 @@ class JobPipelineMixin:
     @staticmethod
     def _reserve_estimate(duration: float | None) -> int:
         if duration is None or duration <= 0:
-            return 600
+            return BOOKLET_BUILD_CREDIT_SECONDS
         return int(math.ceil(duration))
+
+    async def _reserve_non_audio_booklet(self, job: Job) -> None:
+        """Reserve the flat booklet tariff; failures are refunded by job cleanup."""
+        await self.db.reserve(
+            job.user_id, job.submission_id, BOOKLET_BUILD_CREDIT_SECONDS
+        )
+        job.meta["non_audio_booklet_hold"] = True
+
+    async def _settle_non_audio_booklet(self, job: Job) -> None:
+        if job.meta.get("delivery_failed"):
+            return
+        if job.meta.pop("non_audio_booklet_hold", False):
+            await self.db.settle_hold(
+                job.submission_id, BOOKLET_BUILD_CREDIT_SECONDS
+            )
 
     async def _close_cancelled_progress(self, job: Job) -> None:
         progress = job.meta.get("progress")
@@ -716,6 +731,7 @@ class JobPipelineMixin:
         )
         normalized = NormalizedDocument.from_source_text(raw_text, source_type="txt", title=meta.source_name or "")
         await self.db.save_transcription(job.submission_id, engine="direct_text", text=normalized.text, notes_json="")
+        await self._reserve_non_audio_booklet(job)
         job.transition_to("generating_notes")
         await progress.update(40, "تولید جزوهٔ علمی ساختاریافته")
         notes = await self._generate_notes(
@@ -746,6 +762,7 @@ class JobPipelineMixin:
             progress,
             plain_text=normalized.text,
         )
+        await self._settle_non_audio_booklet(job)
 
     async def _run_job(self, job: Job) -> None:
         progress: JobProgress | None = job.meta.get("progress")
@@ -868,6 +885,18 @@ class JobPipelineMixin:
                 except OSError:
                     logger.warning("could not remove job work directory")
                 finally:
+                    if job.meta.get("non_audio_booklet_hold"):
+                        try:
+                            await self._release(
+                                job, "non-audio booklet did not complete"
+                            )
+                            job.meta.pop("non_audio_booklet_hold", None)
+                        except Exception:
+                            logger.warning(
+                                "could not release booklet hold submission=%s",
+                                job.submission_id,
+                                exc_info=True,
+                            )
                     # A pack still ``processing`` here means the job did not
                     # reach its delivery, so it must never look ready.
                     try:
@@ -1267,7 +1296,11 @@ class JobPipelineMixin:
         )
 
         job.transition_to("uploading")
-        await progress.update(70, "ارسال متن خام")
+        await progress.update(
+            75,
+            "آماده‌سازی متن منبع",
+            "متن اسلایدها و صدای ارائه برای ساخت جزوه آماده شد.",
+        )
         raw_text = "\n\n\n".join(part for part in raw_text_parts if part.strip())
         if skipped:
             raw_text += (
@@ -1282,8 +1315,10 @@ class JobPipelineMixin:
             notes_json="",
         )
 
-        settled_duration = prepared.source_duration if prepared is not None else 0
-        await self._settle(job, settled_duration)
+        if prepared is not None:
+            await self._settle(job, prepared.source_duration)
+        elif not self.settings.note_configured:
+            await self._settle(job, 0)
         if not self.settings.note_configured:
             await self._deliver_results(
                 job,
@@ -1294,6 +1329,8 @@ class JobPipelineMixin:
                 progress=progress,
             )
             return
+        if prepared is None:
+            await self._reserve_non_audio_booklet(job)
         job.transition_to("generating_notes")
         await progress.update(85, "تولید جزوهٔ ساختارمند")
         transcript_text = narration_text
@@ -1319,6 +1356,8 @@ class JobPipelineMixin:
             plain_title="جزوهٔ ارائه",
             plain_text=presentation_text,
         )
+        if prepared is None:
+            await self._settle_non_audio_booklet(job)
 
     def _note_stage_callback(self, job: Job, progress: Any) -> Any:
         """Map the note pipeline's own stages onto real job states.

@@ -60,6 +60,27 @@ class ApiV1Tests(unittest.IsolatedAsyncioTestCase):
             s, _ = await asyncio.to_thread(_call_wsgi, self.app, "GET", ep, headers=hdr)
             self.assertTrue(s.startswith("200"), f"{ep} failed: {s}")
 
+    async def test_referral_endpoint_returns_a_real_attribution_code(self) -> None:
+        alice = {"X-Telegram-Init-Data": _sign_init_data(101)}
+        status, body = await asyncio.to_thread(
+            _call_wsgi,
+            self.app,
+            "GET",
+            "/api/v1/me/referrals",
+            headers=alice,
+        )
+        self.assertTrue(status.startswith("200"), status)
+        payload = json.loads(body)
+        code = payload["referral_code"]
+        self.assertEqual(len(code), 8)
+        self.assertEqual(payload["invited_count"], 0)
+
+        db = Database(self.settings.db_path)
+        await db.connect()
+        result, seconds = await db.attribute_referral(202, code)
+        await db.close()
+        self.assertEqual((result, seconds), ("rewarded", 1200))
+
     async def test_plan_and_purchase_options_come_from_the_billing_tables(self) -> None:
         alice = {"X-Telegram-Init-Data": _sign_init_data(101)}
 

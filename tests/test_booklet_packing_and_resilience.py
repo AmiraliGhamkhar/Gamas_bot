@@ -8,9 +8,8 @@ import time
 from unittest.mock import patch
 
 from gamas_bot import llm, llm_quota, notes as n
-from gamas_bot._prompt_block import CHUNK_TOPICS_PREFIX, PACKED_TOPIC_RULE
+from gamas_bot._prompt_block import CHUNK_TOPICS_PREFIX
 from gamas_bot.booklet_verification import verify_and_repair
-from gamas_bot.booklet.outline import _outline_source_units
 from gamas_bot.config import (
     DEFAULT_NOTE_CONTEXT_TOKENS,
     DEFAULT_NOTE_MAX_OUTPUT_TOKENS,
@@ -331,19 +330,6 @@ def test_quota_rpm_wait_recovers_on_last_route_instead_of_failing(tmp_path):
 def test_invalid_booklet_payload_fails_over_to_next_provider_instead_of_fallback(tmp_path):
     settings = _shipped_settings(tmp_path, NOTE_PROVIDERS="avalai,openrouter")
     source_text = "# قانون اول\nجسم ساکن در حالت سکون باقی می‌ماند."
-    document = NormalizedDocument.from_source_text(source_text)
-    outline_units = _outline_source_units(document)
-    refs = [f"u{unit.source_range.start_offset}-{unit.source_range.end_offset}" for unit in outline_units]
-    canonical_outline = {"title": "درس فیزیک", "chapters": [{"id": "c1", "title": "قانون اول", "topics": [
-        {"id": f"t{i}", "title": "قانون اول", "description": "جسم ساکن در حالت سکون باقی می‌ماند.",
-         "source_unit_ids": [ref], "required_dimensions": [], "key_terms": [],
-         "important_numbers": [], "dependencies": []}
-        for i, ref in enumerate(refs)
-    ]}]}
-    outline_response = _FakeResponse(
-        200,
-        {"choices": [{"message": {"content": json.dumps(canonical_outline, ensure_ascii=False)}, "finish_reason": "stop"}]},
-    )
     bad_avalai = _FakeResponse(
         200,
         {"choices": [{"message": {"content": json.dumps({"title": "خالی", "sections": []})}, "finish_reason": "stop"}]},
@@ -370,14 +356,16 @@ def test_invalid_booklet_payload_fails_over_to_next_provider_instead_of_fallback
             ]
         },
     )
-    session = FakeSession([outline_response, bad_avalai, good_openrouter])
+    # Standalone structuring uses the deterministic plan and this test isolates
+    # generation-route failover: malformed content from AvalAI must not trigger
+    # a local fallback while OpenRouter can still produce a valid booklet.
+    session = FakeSession([bad_avalai, good_openrouter])
     notes = asyncio.run(
         n.structure_document(source_text, settings, session)
     )
-    assert len(session.calls) == 3
-    assert "avalai" in session.calls[0]["url"]  # one canonical outline request
-    assert "avalai" in session.calls[1]["url"]  # invalid booklet response
-    assert "openrouter" in session.calls[2]["url"]
+    assert len(session.calls) == 2
+    assert "avalai" in session.calls[0]["url"]
+    assert "openrouter" in session.calls[1]["url"]
     assert notes.quality_state != n.QUALITY_RECOVERED
     assert notes.sections[0].heading == "قانون اول"
 
@@ -478,26 +466,13 @@ def _packed_topic_lines(messages: list[str]) -> list[list[str]]:
 
 
 def test_packed_requests_name_every_topic_in_source_order(tmp_path):
-    """Packing many topics into one request must not hide all but the first."""
+    """Packing may reduce calls but every planned topic remains represented."""
     document = NormalizedDocument.from_source_text(lesson(240))
     settings = _shipped_settings(tmp_path)
     calls: list[str] = []
-    outline_units = _outline_source_units(document)
-    outline_titles = {
-        f"u{unit.source_range.start_offset}-{unit.source_range.end_offset}": unit.title
-        for unit in outline_units
-    }
+    topic_titles = [topic.title for topic in plan_from_document(document).topics]
 
     async def provider(_session, _settings, *, user, task, **_kwargs):
-        if task == "BOOKLET_PLAN":
-            units = json.loads(user)["source_units"]
-            return {"title": "درس", "chapters": [{"id": "c1", "title": "درس", "topics": [
-                {"id": f"t{i}", "title": outline_titles[unit["id"]],
-                 "description": f"Source details for {outline_titles[unit['id']]}",
-                 "source_unit_ids": [unit["id"]], "required_dimensions": [], "key_terms": [],
-                 "important_numbers": [], "dependencies": []}
-                for i, unit in enumerate(units)
-            ]}]}
         if task == "BOOKLET_GENERATION":
             calls.append(user)
         return {
@@ -506,35 +481,23 @@ def test_packed_requests_name_every_topic_in_source_order(tmp_path):
             "final_review": ["جمع\u200cبندی آزمایش."],
         }
 
-    with patch.object(n, "complete_json", side_effect=provider), \
-         patch("gamas_bot.booklet.outline.complete_json", side_effect=provider):
+    with patch.object(n, "complete_json", side_effect=provider):
         asyncio.run(n.structure_document(document, settings, object()))
 
-    assert len(calls) == len(outline_units)
-    for unit, message in zip(outline_units, calls, strict=True):
-        assert unit.title in message
+    combined = "\n".join(calls)
+    positions = [combined.find(title) for title in topic_titles]
+    assert all(position >= 0 for position in positions)
+    assert positions == sorted(positions)
 
 
 def test_single_request_with_packed_topics_names_all_of_them(tmp_path):
-    """A single-part request that owns several topics is not a one-topic lesson."""
+    """A single-part source's planned topics are all named in writer prompts."""
     document = NormalizedDocument.from_source_text(lesson(0))
     settings = _shipped_settings(tmp_path)
     calls: list[str] = []
-    outline_titles = {
-        f"u{unit.source_range.start_offset}-{unit.source_range.end_offset}": unit.title
-        for unit in _outline_source_units(document)
-    }
+    topic_titles = [topic.title for topic in plan_from_document(document).topics]
 
     async def provider(_session, _settings, *, user, task, **_kwargs):
-        if task == "BOOKLET_PLAN":
-            units = json.loads(user)["source_units"]
-            return {"title": "درس", "chapters": [{"id": "c1", "title": "درس", "topics": [
-                {"id": f"t{i}", "title": outline_titles[unit["id"]],
-                 "description": f"Source details for {outline_titles[unit['id']]}",
-                 "source_unit_ids": [unit["id"]], "required_dimensions": [], "key_terms": [],
-                 "important_numbers": [], "dependencies": []}
-                for i, unit in enumerate(units)
-            ]}]}
         if task == "BOOKLET_GENERATION":
             calls.append(user)
         return {
@@ -543,13 +506,13 @@ def test_single_request_with_packed_topics_names_all_of_them(tmp_path):
             "final_review": ["جمع\u200cبندی آزمایش."],
         }
 
-    with patch.object(n, "complete_json", side_effect=provider), \
-         patch("gamas_bot.booklet.outline.complete_json", side_effect=provider):
+    with patch.object(n, "complete_json", side_effect=provider):
         asyncio.run(n.structure_document(document, settings, object()))
 
-    assert len(calls) == len(_outline_source_units(document))
-    for unit, message in zip(_outline_source_units(document), calls, strict=True):
-        assert unit.title in message
+    combined = "\n".join(calls)
+    positions = [combined.find(title) for title in topic_titles]
+    assert all(position >= 0 for position in positions)
+    assert positions == sorted(positions)
 
 
 def test_unheaded_transcript_packs_requests_without_erasing_paragraph_sections(tmp_path):
