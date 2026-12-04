@@ -62,6 +62,10 @@ LEARNING_REFUND_PENDING_NOTICE = (
 )
 LEARNING_PROGRESS_EDIT_TIMEOUT_SECONDS = 1.0
 
+#: Flat tariff for one successful booklet generation without audio.
+BOOKLET_BUILD_CREDIT_SECONDS = 600
+BOOKLET_BUILD_NOTICE = "💳 هزینهٔ هر ساخت جزوهٔ بدون صوت: ۱۰ دقیقه اعتبار."
+
 DOC_UNSUPPORTED_HINT = (
     "⚠️ فقط PDF، Word (docx) یا PowerPoint (pptx) به‌عنوان سند پذیرفته می‌شود."
 )

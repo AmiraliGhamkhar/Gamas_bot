@@ -26,6 +26,8 @@ export interface SubscriptionResponse {
 
 export interface ReferralsResponse {
   invited_count: number;
+  /** Stable bot-side attribution code, not the Telegram user id. */
+  referral_code: string;
 }
 
 export interface PaymentItem {

@@ -338,6 +338,13 @@ async def generate_global_outline(
             merged.append(await request(encode({"local_outlines": pair}), ids))
         current = merged
     outline = validate_outline(current[0], tuple(map(_unit_id, final_units)))
+    if lineage_events is not None:
+        record_lineage_event(
+            lineage_events, stage="global_outline", event="outline_result", status="validated",
+            topic_ids=tuple(topic["id"] for chapter in outline["chapters"] for topic in chapter["topics"]),
+            source_block_ids=tuple(block.id for block in document.source_blocks),
+            source_range=(0, len(document.text)),
+        )
     logger.info("booklet outline source_chars=%d units=%d local_outlines=%d chapters=%d topics=%d",
                 len(document.text), len(final_units), len(local_outlines), len(outline["chapters"]),
                 sum(len(chapter["topics"]) for chapter in outline["chapters"]))

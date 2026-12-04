@@ -25,6 +25,8 @@ from telethon.tl.custom import Message
 from . import texts
 from .billing import format_seconds_as_credits
 from .bot_ui import (
+    BOOKLET_BUILD_CREDIT_SECONDS,
+    BOOKLET_BUILD_NOTICE,
     DOC_EXTRACTION_STOPPED,
     DOC_GENERATE_QUESTIONS,
     FREE_TRY_BADGE,
@@ -35,6 +37,7 @@ from .bot_ui import (
     QUIZ_COUNTS,
     TELEGRAM_CAPTION_LIMIT,
 )
+from .db import InsufficientBalanceError
 from .db_study_packs import (
     ASSET_KIND_TRANSCRIPT,
     SOURCE_KIND_DOCUMENT_TEXT,
@@ -96,7 +99,14 @@ from .office_notes import (
     office_source_chunks,
 )
 from .pdf_export import build_office_pdf
-from .progress import WorkProgress, completed_progress_text, failed_progress_text, to_persian_digits
+from .progress import (
+    DEFAULT_DONE_HEADLINE,
+    DEFAULT_PROGRESS_HEADLINE,
+    WorkProgress,
+    completed_progress_text,
+    failed_progress_text,
+    to_persian_digits,
+)
 from .telegram_text import button_label
 from .telegram_transfer import UploadTooLargeError
 from .textnorm import normalize_for_compare
@@ -347,6 +357,8 @@ class DocumentOfficeWorkflowMixin:
             lines.append(texts.DOCUMENT_EMBEDDED_IMAGES_NOTICE)
         if source_type == "pptx":
             lines.append(texts.PRESENTATION_PROCESSING_NOTICE)
+        if self.settings.office_enabled and self.settings.note_configured:
+            lines.append(BOOKLET_BUILD_NOTICE)
         lines.extend(("", texts.DOCUMENT_TEXT_PREVIEW, preview_text(str(document.get("text_preview", document.get("text")) or ""))))
         return "\n".join(lines)
 
@@ -357,11 +369,11 @@ class DocumentOfficeWorkflowMixin:
                 [
                     [
                         Button.inline(
-                            "📘 جزوهٔ کامل — Word + PDF",
+                            "📘 جزوهٔ کامل · ۱۰ دقیقه اعتبار",
                             f"doc:note:{document_id}:full".encode("ascii"),
                         ),
                         Button.inline(
-                            "⚡ مرور سریع — Word + PDF",
+                            "⚡ مرور سریع · ۱۰ دقیقه اعتبار",
                             f"doc:note:{document_id}:compact".encode("ascii"),
                         ),
                     ],
@@ -445,7 +457,7 @@ class DocumentOfficeWorkflowMixin:
         return [
             [
                 Button.inline(
-                    "📘 جزوهٔ کامل — Word + PDF",
+                    "📘 جزوهٔ کامل · ۱۰ دقیقه اعتبار",
                     b"office:fmt:booklet",
                 )
             ],
@@ -505,10 +517,11 @@ class DocumentOfficeWorkflowMixin:
         session.updated_at = self.deps.monotonic()
         await self._edit_or_reply(  # type: ignore[attr-defined]
             event,
-            "🗂 آفیس رایگان\n\n"
+            "🗂 آفیس\n\n"
             "متن را اینجا بچسبانید یا چند پیام بفرستید؛ فایل‌های .txt، .md، .markdown، .csv و .tsv هم پذیرفته می‌شوند.\n"
             f"سقف هر سند {to_persian_digits(self.settings.office_max_chars)} نویسه است.\n"
-            "پس از پایان، قالب Word، Excel، PowerPoint یا PDF را انتخاب کنید. "
+            "خروجی‌های معمولی Word، Excel، PowerPoint و PDF رایگان‌اند؛ "
+            f"{BOOKLET_BUILD_NOTICE} "
             "هر خروجی جداگانه قابل ساخت است؛ سقف ورودی و ظرفیت پردازش اعمال می‌شود.",
             self._office_session_keyboard(),
         )
@@ -919,15 +932,16 @@ class DocumentOfficeWorkflowMixin:
         operation: Any,
         library_kind: str = "office",
         content_text: str | None = None,
+        billable_seconds: int = 0,
     ) -> None:
         if not self.settings.office_enabled:
             await self._ack(  # type: ignore[attr-defined]
-                event, "آفیس رایگان در تنظیمات سرور غیرفعال است.", alert=True
+                event, "ساخت این خروجی در تنظیمات سرور غیرفعال است.", alert=True
             )
             return
         if user_id in self._office_in_flight:
             await self._ack(  # type: ignore[attr-defined]
-                event, "یک خروجی آفیس رایگان برای شما در حال ساخت است.", alert=True
+                event, "یک خروجی برای شما در حال ساخت است.", alert=True
             )
             return
         now = self.deps.monotonic()
@@ -955,6 +969,51 @@ class DocumentOfficeWorkflowMixin:
             return
         self._office_last_use[user_id] = now
         self._office_in_flight.add(user_id)
+        billing_submission_id: int | None = None
+        billing_settled = False
+        if billable_seconds > 0:
+            try:
+                billing_submission_id = await self.db.create_submission(
+                    user_id, "booklet", "document-booklet"
+                )
+                await self.db.reserve(
+                    user_id, billing_submission_id, billable_seconds
+                )
+                await self.db.set_submission_status(
+                    billing_submission_id, "processing"
+                )
+            except InsufficientBalanceError:
+                if billing_submission_id is not None:
+                    await self.db.set_submission_status(
+                        billing_submission_id,
+                        "rejected",
+                        error="insufficient balance",
+                        error_kind="billing",
+                    )
+                self._office_in_flight.discard(user_id)
+                await self._ack(  # type: ignore[attr-defined]
+                    event, texts.INSUFFICIENT_CREDIT, alert=True
+                )
+                return
+            except Exception:
+                logger.exception("could not reserve booklet credit user=%s", user_id)
+                self._office_in_flight.discard(user_id)
+                if billing_submission_id is not None:
+                    await self.db.release_hold(
+                        billing_submission_id, "booklet billing setup failed"
+                    )
+                    await self.db.set_submission_status(
+                        billing_submission_id,
+                        "failed",
+                        error="billing setup failed",
+                        error_kind="billing",
+                    )
+                await self._ack(  # type: ignore[attr-defined]
+                    event,
+                    "ثبت اعتبار برای ساخت جزوه انجام نشد؛ کمی بعد دوباره تلاش کنید.",
+                    alert=True,
+                )
+                return
         task = asyncio.current_task()
         if task is not None:
             self._office_tasks.add(task)
@@ -962,13 +1021,23 @@ class DocumentOfficeWorkflowMixin:
         delivered = 0
         progress = WorkProgress.for_editor(
             lambda text: self._edit(event, text, []),  # type: ignore[attr-defined]
-            headline="🗂 آفیس",
-            done_headline="✅ فایل آماده شد",
-            submission_id=None,
+            headline=(
+                DEFAULT_PROGRESS_HEADLINE if billable_seconds else "🗂 آفیس"
+            ),
+            done_headline=(
+                DEFAULT_DONE_HEADLINE if billable_seconds else "✅ فایل آماده شد"
+            ),
+            submission_id=billing_submission_id,
         )
         try:
             await progress.update(
-                4, stage, "درخواست ثبت شد؛ ساخت به‌زودی آغاز می‌شود."
+                15 if billable_seconds else 4,
+                stage,
+                (
+                    f"درخواست ثبت شد؛ {BOOKLET_BUILD_NOTICE}"
+                    if billable_seconds
+                    else "درخواست ثبت شد؛ ساخت به‌زودی آغاز می‌شود."
+                ),
             )
             async with self._office_semaphore:
                 workdir = Path(
@@ -992,12 +1061,17 @@ class DocumentOfficeWorkflowMixin:
                 ) in enumerate(outputs):
                     if not payload or len(payload) > MAX_OFFICE_OUTPUT_BYTES:
                         raise OfficeError(
-                            "حجم خروجی از سقف آفیس رایگان بیشتر است؛ سند را کوچک‌تر کنید."
+                            "حجم خروجی از سقف مجاز بیشتر است؛ سند را کوچک‌تر کنید."
                         )
                     path = workdir / filename
+                    delivery_percent = (
+                        96 + round(3 * index / max(1, total - 1))
+                        if billable_seconds
+                        else self.OFFICE_BUILD_PERCENT
+                        + round(self.OFFICE_DELIVERY_PERCENT * index / total)
+                    )
                     await progress.update(
-                        self.OFFICE_BUILD_PERCENT
-                        + round(self.OFFICE_DELIVERY_PERCENT * index / total),
+                        delivery_percent,
                         "ارسال فایل خروجی",
                         f"{Path(filename).suffix.lower()} در حال ارسال است…",
                     )
@@ -1049,12 +1123,25 @@ class DocumentOfficeWorkflowMixin:
                         payload=payload,
                         content_text=content_text,
                     )
+            if billing_submission_id is not None:
+                await self.db.settle_hold(
+                    billing_submission_id, billable_seconds
+                )
+                billing_settled = True
+                await self.db.set_submission_status(billing_submission_id, "done")
             resolved_success = (
                 success_text(outputs) if callable(success_text) else success_text
             )
             if library_kind == "booklet":
                 completion_buttons = [*buttons, [Button.inline(texts.BTN_REFERRALS, b"ref:result")]]
-                await self._edit(event, resolved_success, completion_buttons)  # type: ignore[attr-defined]
+                await self._edit(  # type: ignore[attr-defined]
+                    event,
+                    completed_progress_text(
+                        resolved_success,
+                        headline=(DEFAULT_DONE_HEADLINE if billable_seconds else "✅ فایل آماده شد"),
+                    ),
+                    completion_buttons,
+                )
             else:
                 await self._edit(  # type: ignore[attr-defined]
                     event,
@@ -1080,6 +1167,23 @@ class DocumentOfficeWorkflowMixin:
                 buttons,
             )
         finally:
+            if billing_submission_id is not None and not billing_settled:
+                try:
+                    await self.db.release_hold(
+                        billing_submission_id, "booklet generation failed"
+                    )
+                    await self.db.set_submission_status(
+                        billing_submission_id,
+                        "failed",
+                        error="booklet generation failed",
+                        error_kind="processing",
+                    )
+                except Exception:
+                    logger.warning(
+                        "could not release booklet billing hold submission=%s",
+                        billing_submission_id,
+                        exc_info=True,
+                    )
             if workdir is not None:
                 await run_file_io(shutil.rmtree, workdir, ignore_errors=True)
             self._office_in_flight.discard(user_id)
@@ -1249,7 +1353,7 @@ class DocumentOfficeWorkflowMixin:
     ) -> None:
         if not self.settings.office_enabled:
             await self._ack(  # type: ignore[attr-defined]
-                event, "آفیس رایگان در تنظیمات سرور غیرفعال است.", alert=True
+                event, "ساخت این خروجی در تنظیمات سرور غیرفعال است.", alert=True
             )
             return
         document = await self.db.document_get(user_id, document_id)
@@ -1310,13 +1414,13 @@ class DocumentOfficeWorkflowMixin:
             fallback_used = False
             full_notes: Any = None
             await progress.update(
-                10,
+                15,
                 "آماده‌سازی بخش‌های سند",
                 f"{to_persian_digits(len(chunks))} بخش منبع آماده شد.",
             )
             if mode == "full":
                 await progress.update(
-                    20,
+                    40,
                     "تولید جزوهٔ منبع‌محور",
                     "ساخت متن ممکن است چند دقیقه طول بکشد…",
                 )
@@ -1325,13 +1429,13 @@ class DocumentOfficeWorkflowMixin:
                     """Mirror the lecture pipeline's stages on the progress bar."""
                     if name == "validating":
                         await progress.update(
-                            34,
+                            88,
                             "اعتبارسنجی جزوه با متن سند",
                             "هر بخش جزوه با متن اصلی تطبیق داده می‌شود؛ بخش بی‌پشتوانه برمی‌گردد…",
                         )
                     elif name == "compiling":
                         await progress.update(
-                            40,
+                            91,
                             "ویرایش نهایی جزوه",
                             "ویرایش تحریریهٔ نهایی و یکدست‌سازی ساختار جزوه…",
                         )
@@ -1367,14 +1471,14 @@ class DocumentOfficeWorkflowMixin:
                 )
             else:
                 await progress.update(
-                    20,
+                    40,
                     "استخراج نکته‌های فشرده",
                     "ساخت یادداشت ممکن است چند دقیقه طول بکشد…",
                 )
 
                 async def _compact_chunk(done: int, total: int) -> None:
                     await progress.update(
-                        20 + round(16 * done / max(1, total)),
+                        40 + round(35 * done / max(1, total)),
                         "استخراج نکته‌های فشرده",
                         f"بخش {to_persian_digits(done)} از {to_persian_digits(total)} مرور شد…",
                     )
@@ -1382,7 +1486,7 @@ class DocumentOfficeWorkflowMixin:
                 async def _compact_stage(name: str) -> None:
                     if name == "validating":
                         await progress.update(
-                            38,
+                            88,
                             "اعتبارسنجی نکته‌ها با متن سند",
                             "عددها و اصطلاح‌های منبع در نکته‌ها بررسی می‌شود…",
                         )
@@ -1411,7 +1515,7 @@ class DocumentOfficeWorkflowMixin:
                     heading_offset=OFFICE_HEADING_OFFSET,
                 )
             await progress.update(
-                self.OFFICE_BUILD_PERCENT - 10,
+                93,
                 "ساخت فایل‌های Word و PDF",
                 "خروجی‌های گرافیکی جزوه آماده می‌شوند…",
             )
@@ -1447,7 +1551,7 @@ class DocumentOfficeWorkflowMixin:
                         full_notes,
                         reference=reference,
                         announce=lambda label: progress.update(
-                            self.OFFICE_BUILD_PERCENT - 6, label
+                            95, label
                         ),
                     )
                 except Exception:
@@ -1511,6 +1615,7 @@ class DocumentOfficeWorkflowMixin:
             operation=build,
             library_kind="booklet",
             content_text=normalize_content_text(source_text),
+            billable_seconds=BOOKLET_BUILD_CREDIT_SECONDS,
         )
 
     async def _guard_file_intake(self, event: Any, operation: Any) -> None:
@@ -1985,7 +2090,7 @@ class DocumentOfficeWorkflowMixin:
         async def build(_workdir: Path, progress: WorkProgress) -> list[Any]:
             nonlocal verification_incomplete
             await progress.update(
-                20,
+                40,
                 "تحلیل و ساختاردهی علمی متن",
                 "تبدیل متن خام به جزوهٔ علمی دسته‌بندی‌شده…",
             )
@@ -2003,7 +2108,7 @@ class DocumentOfficeWorkflowMixin:
                                        (notes.verification_report is not None and not notes.verification_report.passed))
             resolved_title = notes.display_title or title
             await progress.update(
-                self.OFFICE_BUILD_PERCENT - 12,
+                93,
                 "ساخت فایل‌های گرافیکی PDF و Word",
             )
             pdf_payload = await run_cpu_bound(
@@ -2028,7 +2133,7 @@ class DocumentOfficeWorkflowMixin:
                         notes,
                         reference=reference,
                         announce=lambda label: progress.update(
-                            self.OFFICE_BUILD_PERCENT - 5, label
+                            95, label
                         ),
                     )
                 except Exception:
@@ -2077,6 +2182,7 @@ class DocumentOfficeWorkflowMixin:
             operation=build,
             library_kind="booklet",
             content_text=normalize_content_text(raw_text),
+            billable_seconds=BOOKLET_BUILD_CREDIT_SECONDS,
         )
 
     async def _route_office_callback(
@@ -2091,7 +2197,7 @@ class DocumentOfficeWorkflowMixin:
             return
         if user_id in self._office_in_flight:
             await self._ack(  # type: ignore[attr-defined]
-                event, "خروجی آفیس رایگان شما در حال ساخت است.", alert=True
+                event, "خروجی شما در حال ساخت است.", alert=True
             )
             return
         if action == "start" and len(parts) == 2:

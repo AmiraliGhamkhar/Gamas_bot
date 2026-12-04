@@ -271,6 +271,7 @@ async def generate(
         trace.final_stage = PipelineStage.GLOBAL_OUTLINE.value
         active_checkpoint.plan = await build_content_plan(
             normalized, settings, session, lineage_events=active_checkpoint.lineage_events,
+            use_global_outline=settings.note_global_outline,
         )
     else:
         active_checkpoint.plan.validate(normalized)

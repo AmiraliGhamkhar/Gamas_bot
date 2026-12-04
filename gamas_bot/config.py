@@ -573,6 +573,8 @@ class Settings:
     note_chunk_chars: int
     note_concurrency: int
     note_compile: bool
+    #: Build the pipeline's canonical plan from a provider-generated Global Outline.
+    note_global_outline: bool
     note_compile_max_chars: int
     note_reasoning_effort: str
     #: Enables early chunk-level grounding cleanup and bounded LLM repair. The
@@ -1285,6 +1287,7 @@ def from_env(env_file: str | None = None) -> Settings:
             "NOTE_CONCURRENCY", DEFAULT_NOTE_CONCURRENCY, minimum=1, maximum=8
         ),
         note_compile=_env_bool("NOTE_COMPILE", False),
+        note_global_outline=_env_bool("NOTE_GLOBAL_OUTLINE", True),
         note_unknown_model_context_tokens=_env_int("NOTE_UNKNOWN_MODEL_CONTEXT_TOKENS", 32_768, minimum=2048),
         note_unknown_model_max_output_tokens=_env_int("NOTE_UNKNOWN_MODEL_MAX_OUTPUT_TOKENS", 4_096, minimum=256),
         note_capacity_safety_tokens=_env_int("NOTE_CAPACITY_SAFETY_TOKENS", 512, minimum=0),

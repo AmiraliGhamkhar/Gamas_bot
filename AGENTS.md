@@ -56,8 +56,11 @@ Keep changes small and practical.
   undo a charge for the stored transcript.
 - Learning debits commit with a durable pending charge; save finalizes; failure,
   cancel, preview expiry and recovery refund at most once.
-- Office, document notes and exports never spend credit or gifts, though they may
-  cost the operator provider money.
+- Office exports and document extraction never spend credit. A non-audio
+  booklet build (document notes, raw-text booklet, or a presentation without
+  narration) reserves 600 seconds and settles only after successful delivery;
+  any failed build releases the hold. Audio jobs keep their measured-duration
+  billing behavior.
 - Receipts never grant credit; approval, credit and audit commit together.
 
 ## Documents and Persian text

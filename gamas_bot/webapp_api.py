@@ -538,11 +538,16 @@ def make_wsgi_app(
 
             if path == "/api/v1/me/referrals" and method == "GET":
                 async def _refs(db: Database) -> dict[str, Any]:
+                    await db.ensure_user(user_id, "")
                     rows = await db.db.execute_fetchall(
                         "SELECT COUNT(*) AS cnt FROM referrals WHERE referrer_id = ?",
                         (user_id,),
                     )
-                    return {"invited_count": int(rows[0]["cnt"]) if rows else 0}
+                    first = next(iter(rows), None)
+                    return {
+                        "invited_count": int(first["cnt"]) if first is not None else 0,
+                        "referral_code": await db.ensure_referral_code(user_id),
+                    }
 
                 return _json_response(
                     start_response, "200 OK", asyncio.run(_with_db(cfg, _refs))
@@ -903,9 +908,9 @@ def make_wsgi_app(
                         start_response, "403 Forbidden", {"error": "forbidden"}
                     )
                 body = _read_json_body(environ)
-                qid = body.get("question_id")
+                moderation_qid = body.get("question_id")
                 action = str(body.get("action") or "").strip()
-                if isinstance(qid, bool) or not isinstance(qid, int) or action not in {"approve", "reject"}:
+                if isinstance(moderation_qid, bool) or not isinstance(moderation_qid, int) or action not in {"approve", "reject"}:
                     return _json_response(
                         start_response, "400 Bad Request", {"error": "invalid payload"}
                     )
@@ -914,7 +919,7 @@ def make_wsgi_app(
                 async def _mod(db: Database) -> bool:
                     cur = await db.db.execute(
                         "UPDATE explore_questions SET status = ? WHERE question_id = ?",
-                        (new_status, qid),
+                        (new_status, moderation_qid),
                     )
                     await db.db.commit()
                     return cur.rowcount > 0
@@ -924,7 +929,9 @@ def make_wsgi_app(
                         start_response, "404 Not Found", {"error": "not found"}
                     )
                 return _json_response(
-                    start_response, "200 OK", {"question_id": qid, "status": new_status}
+                    start_response,
+                    "200 OK",
+                    {"question_id": moderation_qid, "status": new_status},
                 )
 
             # ------------------------------------------------ Explore APIs
@@ -952,7 +959,7 @@ def make_wsgi_app(
 
             if path in {"/api/v1/explore/impressions", "/api/v1/explore/engagement"} and method == "POST":
                 body = _read_json_body(environ)
-                qid = body.get("question_id")
+                impression_qid = body.get("question_id")
                 raw_dwell = body.get("dwell_ms")
                 # "source_opened" is a real interest signal from the scroll
                 # feed: the user expanded the academic citation. It is recorded
@@ -969,7 +976,7 @@ def make_wsgi_app(
                     return _json_response(
                         start_response, "400 Bad Request", {"error": "invalid payload"}
                     )
-                if isinstance(qid, bool) or not isinstance(qid, int) or dwell_ms < 0:
+                if isinstance(impression_qid, bool) or not isinstance(impression_qid, int) or dwell_ms < 0:
                     return _json_response(
                         start_response, "400 Bad Request", {"error": "invalid payload"}
                     )
@@ -980,7 +987,7 @@ def make_wsgi_app(
                 async def _imp(db: Database) -> bool:
                     exists = await db.db.execute_fetchall(
                         "SELECT 1 FROM explore_questions WHERE question_id = ? AND status = 'approved'",
-                        (qid,),
+                        (impression_qid,),
                     )
                     if not exists:
                         return False
@@ -989,7 +996,7 @@ def make_wsgi_app(
                         INSERT INTO explore_impressions(user_id, question_id, shown_at, dwell_ms, signal)
                         VALUES(?, ?, ?, ?, ?)
                         """,
-                        (user_id, qid, _utc_now_iso(), dwell_ms, signal),
+                        (user_id, impression_qid, _utc_now_iso(), dwell_ms, signal),
                     )
                     await db.db.commit()
                     return True
@@ -1002,7 +1009,7 @@ def make_wsgi_app(
 
             if path == "/api/v1/explore/answers" and method == "POST":
                 body = _read_json_body(environ)
-                qid = body.get("question_id")
+                explore_answer_qid = body.get("question_id")
                 chosen = body.get("chosen_index")
                 raw_dwell = body.get("dwell_ms")
                 if isinstance(raw_dwell, (bool, float)):
@@ -1016,8 +1023,8 @@ def make_wsgi_app(
                         start_response, "400 Bad Request", {"error": "invalid payload"}
                     )
                 if (
-                    isinstance(qid, bool)
-                    or not isinstance(qid, int)
+                    isinstance(explore_answer_qid, bool)
+                    or not isinstance(explore_answer_qid, int)
                     or isinstance(chosen, bool)
                     or not isinstance(chosen, int)
                     or chosen < 0
@@ -1037,11 +1044,12 @@ def make_wsgi_app(
                         FROM explore_questions
                         WHERE question_id = ? AND status = 'approved'
                         """,
-                        (qid,),
+                        (explore_answer_qid,),
                     )
-                    if not rows:
+                    first = next(iter(rows), None)
+                    if first is None:
                         return None
-                    correct_idx = int(rows[0]["correct_index"])
+                    correct_idx = int(first["correct_index"])
                     is_correct = 1 if chosen == correct_idx else 0
                     now = _utc_now_iso()
                     await db.db.execute(
@@ -1049,11 +1057,11 @@ def make_wsgi_app(
                         INSERT INTO explore_impressions(user_id, question_id, shown_at, dwell_ms, signal, is_correct)
                         VALUES(?, ?, ?, ?, 3, ?)
                         """,
-                        (user_id, qid, now, max(0, dwell_ms), is_correct),
+                        (user_id, explore_answer_qid, now, max(0, dwell_ms), is_correct),
                     )
                     points_awarded = 0
                     if is_correct:
-                        ref_id = f"explore_q:{qid}"
+                        ref_id = f"explore_q:{explore_answer_qid}"
                         cur = await db.db.execute(
                             """
                             INSERT OR IGNORE INTO reward_points_ledger(user_id, delta, reason, ref_id, created_at)
@@ -1067,11 +1075,11 @@ def make_wsgi_app(
                     # The citation travels with the answer result too, so a
                     # card answered before its feed payload was enriched still
                     # renders its source panel without a second round-trip.
-                    source = row_source_payload(dict(rows[0]))
+                    source = row_source_payload(dict(first))
                     return {
                         "is_correct": bool(is_correct),
                         "correct_index": correct_idx,
-                        "explanation": rows[0]["explanation"] or "",
+                        "explanation": first["explanation"] or "",
                         "points_awarded": points_awarded,
                         "source": source,
                         "verified": source is not None,

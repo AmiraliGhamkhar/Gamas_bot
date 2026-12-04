@@ -401,6 +401,7 @@ class OfficeFlowTests(unittest.IsolatedAsyncioTestCase):
             chunks_json=chunks_to_json(cached),
         )
         self.assertTrue(created)
+        await self.db.add_credit(self.user_id, 3_600, note="booklet billing test")
         before = await self.billing_snapshot()
 
         full = self.callback(f"doc:note:{doc_id}:full")
@@ -409,6 +410,12 @@ class OfficeFlowTests(unittest.IsolatedAsyncioTestCase):
         await self.bot._handle_callback(compact)
         self.assertIn("پوشش یا راستی‌آزمایی آن کامل تأیید نشد", full.edits[-1]["text"])
         self.assertIn("جزوه شما آماده است", compact.edits[-1]["text"])
+        for milestone in ("۱۵٪", "۴۰٪", "۹۳٪", "۱۰۰٪"):
+            self.assertTrue(
+                any(milestone in frame["text"] for frame in full.edits),
+                f"missing shared booklet progress milestone {milestone}",
+            )
+        self.assertFalse(full.responses, "progress must edit the existing callback message")
         for callback in (full, compact):
             result = callback.edits[-1]
             self.assertIn(b"ref:result", [button.type.data for row in result["buttons"] for button in row])
@@ -446,7 +453,12 @@ class OfficeFlowTests(unittest.IsolatedAsyncioTestCase):
         stored = await self.db.document_get(self.user_id, doc_id)
         self.assertEqual(stored["text"], source)
         self.assertEqual(stored["file_msg_ref"], f"{self.user_id}:900")
-        self.assertEqual(await self.billing_snapshot(), before)
+        after = await self.billing_snapshot()
+        self.assertEqual(after[0], before[0] - 1_200)
+        self.assertEqual(after[1], before[1])
+        debits = [row for row in after[2] if row[0] == "debit"]
+        self.assertEqual(len(debits), 2)
+        self.assertEqual([row[1] for row in debits], [600, 600])
         items = await self.db.library_list(self.user_id, limit=10)
         self.assertEqual(len(items), 4)
         self.assertTrue(all(item["kind"] == "booklet" for item in items))
@@ -463,6 +475,28 @@ class OfficeFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(base, compact_text)
         self.assertNotIn("راهنمای سامانه.pdf", items[0]["title"])
 
+    async def test_document_booklet_requires_credit_before_generation(self):
+        source = "سند آزمایشی برای ساخت جزوهٔ بدون صوت و بررسی اعتبار."
+        doc_id, _created = await self.db.document_add(
+            self.user_id,
+            file_msg_ref=f"{self.user_id}:921",
+            title="سند آزمایشی.pdf",
+            source_type="pdf",
+            page_count=1,
+            sha256=hashlib.sha256(source.encode()).hexdigest(),
+            text=source,
+            chunks_json="[]",
+        )
+        callback = self.callback(f"doc:note:{doc_id}:full")
+        await self.bot._handle_callback(callback)
+        self.assertTrue(any("اعتبار شما کافی نیست" in (text or "") for text, _ in callback.answers))
+        self.assertFalse(self.capture.file_payloads)
+        rows = await self.db.read_db.execute_fetchall(
+            "SELECT COUNT(*) FROM ledger WHERE user_id = ? AND kind = 'debit'",
+            (self.user_id,),
+        )
+        self.assertEqual(rows[0][0], 0)
+
     async def test_full_office_invalid_render_fails_without_delivery_or_credit_debit(self):
         source = "متن آزمایشی برای بررسی اعتبار فایل نهایی در آفیس."
         doc_id, created = await self.db.document_add(
@@ -471,6 +505,7 @@ class OfficeFlowTests(unittest.IsolatedAsyncioTestCase):
             text=source, chunks_json="[]",
         )
         self.assertTrue(created)
+        await self.db.add_credit(self.user_id, 1_200, note="failed booklet test")
         before = await self.billing_snapshot()
         callback = self.callback(f"doc:note:{doc_id}:full")
         with mock.patch("gamas_bot.bot_documents.build_notes_pdf", return_value=b"invalid nonempty PDF"):

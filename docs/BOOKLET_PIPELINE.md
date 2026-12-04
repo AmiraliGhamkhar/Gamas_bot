@@ -109,9 +109,10 @@ canonical text.
 ### 2.4 Global Outline — the source of the canonical plan
 
 `gamas_bot/booklet/outline.py` generates a Global Outline directly from exact
-normalized source units before section generation whenever an eligible
-note-provider route is configured. No preliminary `ContentPlan` is built or
-passed as an outline seed. The provider outline is a transient, strict response:
+normalized source units before section generation when `NOTE_GLOBAL_OUTLINE`
+is enabled (the shipped default) and a note-provider route is configured. No
+preliminary `ContentPlan` is built or passed as an outline seed. Standalone
+legacy structuring can retain deterministic planning when the setting is off. The provider outline is a transient, strict response:
 it may reference only known source units, must cover every unit exactly once
 and in order, and cannot replace source evidence. Without an eligible route,
 or when generation/validation fails, the deterministic fallback is built from

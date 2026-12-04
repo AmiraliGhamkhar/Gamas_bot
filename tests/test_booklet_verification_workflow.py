@@ -41,6 +41,7 @@ from tests.support import make_settings
 
 def _settings(*, strict: bool = True, fallback: bool = True, repair_budget: int = 4) -> Settings:
     return make_settings(
+        note_global_outline=True,
         note_strict_grounding=strict,
         note_quality_gate="repair",
         note_enable_deterministic_fallback=fallback,
@@ -247,7 +248,7 @@ def test_real_generation_path_traces_source_through_final_sections(caplog) -> No
         }
 
     settings = make_settings(
-        avalai_api_key="trace-fixture-key", note_compile=False,
+        avalai_api_key="trace-fixture-key", note_global_outline=True, note_compile=False,
         note_strict_grounding=False, note_completeness_fill=False,
     )
     caplog.set_level("INFO", logger="gamas_bot.booklet_telemetry")
@@ -313,7 +314,7 @@ def test_generation_failure_and_fallback_are_linked_to_the_source_unit() -> None
         raise LLMError("synthetic provider failure")
 
     settings = make_settings(
-        avalai_api_key="trace-fixture-key", note_compile=False,
+        avalai_api_key="trace-fixture-key", note_global_outline=True, note_compile=False,
         note_strict_grounding=False, note_enable_deterministic_fallback=True,
     )
     with patch("gamas_bot.booklet.outline.complete_json", new=provider), patch.object(
@@ -355,7 +356,7 @@ def test_repair_request_and_result_retain_target_lineage() -> None:
         return {"sections": [{"heading": "Length", "paragraphs": ["Length is 75 mm."]}]}
 
     settings = make_settings(
-        avalai_api_key="trace-fixture-key", note_compile=False,
+        avalai_api_key="trace-fixture-key", note_global_outline=True, note_compile=False,
         note_strict_grounding=True, note_quality_gate="repair", note_completeness_fill=False,
     )
     with patch("gamas_bot.booklet.outline.complete_json", new=provider), patch.object(
@@ -406,7 +407,7 @@ def test_packed_generation_links_each_section_to_its_outline_topic() -> None:
         ]}
 
     settings = make_settings(
-        avalai_api_key="trace-fixture-key", note_compile=False,
+        avalai_api_key="trace-fixture-key", note_global_outline=True, note_compile=False,
         note_strict_grounding=False, note_completeness_fill=False,
         note_pack_target_chars=4000,
     )

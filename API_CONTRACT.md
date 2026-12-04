@@ -35,7 +35,7 @@ otherwise `403 Forbidden`.
 | `GET /api/v1/me/plan` | current plan code/title, active window (`expires_at`), and `unlimited` |
 | `GET /api/v1/plans` | `{"plans": [{"code", "hours", "price", "original_price", "validity_days"}]}` — read from the `plans` table, priced > 0 only |
 | `GET /api/v1/me/payments` | `{"payments": [{"payment_id", "plan_code", "status", "created_at", "amount_toman", "purchased_seconds"}]}` (latest 50, price is the order-time snapshot) |
-| `GET /api/v1/me/referrals` | `{"invited_count": int}` |
+| `GET /api/v1/me/referrals` | `{"invited_count": int, "referral_code": string}`. The stable code is used in `https://t.me/<bot>?start=ref_<code>` links; it is not the Telegram user id. |
 
 ## Library (Study Packs)
 

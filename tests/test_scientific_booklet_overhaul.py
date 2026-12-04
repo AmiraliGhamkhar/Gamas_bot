@@ -526,6 +526,7 @@ class RawTextAndOfficeBookletIntakeTests(unittest.IsolatedAsyncioTestCase):
 
         user_id = 7003
         await self.db.ensure_user(user_id, "tester")
+        await self.db.add_credit(user_id, 1_200, note="raw-text booklet test")
         raw_text = (
             "در این جلسه داروی متفورمین به عنوان خط اول درمان دیابت نوع ۲ بررسی شد. "
             "معیار منع مصرف کلیوی eGFR < 30 است و باید پیش از تجویز بررسی شود."
@@ -588,6 +589,12 @@ class RawTextAndOfficeBookletIntakeTests(unittest.IsolatedAsyncioTestCase):
         validate_pdf_artifact(bytes(pdf_row["content"]))
         validate_docx_artifact(bytes(docx_row["content"]))
         self.assertIn("فارماکولوژی", bytes(html_row["content"]).decode("utf-8"))
+        self.assertEqual(await self.db.available_seconds(user_id), 600)
+        debit_rows = await self.db.read_db.execute_fetchall(
+            "SELECT seconds FROM ledger WHERE user_id = ? AND kind = 'debit'",
+            (user_id,),
+        )
+        self.assertEqual([row[0] for row in debit_rows], [600])
 
     async def test_office_format_keyboard_offers_scientific_booklet(self) -> None:
         from tests.test_bot import menu_payloads
@@ -600,6 +607,7 @@ class RawTextAndOfficeBookletIntakeTests(unittest.IsolatedAsyncioTestCase):
 
         user_id = 7004
         await self.db.ensure_user(user_id, "office_user")
+        await self.db.add_credit(user_id, 1_200, note="office booklet test")
         session = self.bot._office_new_session(user_id, FakeMessageEvent(user_id, "start").message)
         assert session is not None
         session.add(
@@ -658,6 +666,7 @@ class RawTextAndOfficeBookletIntakeTests(unittest.IsolatedAsyncioTestCase):
                 validate_docx_artifact(data)
             elif name.endswith(".html"):
                 self.assertIn("فارماکولوژی", data.decode("utf-8"))
+        self.assertEqual(await self.db.available_seconds(user_id), 600)
 
 
 if __name__ == "__main__":
